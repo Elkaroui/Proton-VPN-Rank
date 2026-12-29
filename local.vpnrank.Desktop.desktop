@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=VPNRank
+GenericName=VPN server dashboard
+Comment=Find, compare and connect to Proton VPN servers
+Exec=vpnrank
+Icon=vpnrank
+Terminal=false
+Categories=Network;
+Keywords=Proton;VPN;Speed;Servers;
+StartupNotify=true

@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+lib="$root/usr/lib/vpnrank"
+export PYTHONDONTWRITEBYTECODE=1
+if [ -n "${APPIMAGE:-}" ]; then export VPNRANK_APPIMAGE="$APPIMAGE"; fi
+case "${1:-}" in
+    --install)
+        dest="$HOME/Applications/VPNRank.AppImage"
+        data="${XDG_DATA_HOME:-$HOME/.local/share}"
+        icons="$data/icons/hicolor/scalable/apps"
+        mkdir -p "$HOME/Applications" "$icons" "$data/applications"
+        if [ "$APPIMAGE" != "$dest" ]; then
+            install -m755 "$APPIMAGE" "$dest.new"
+            mv -f "$dest.new" "$dest"
+        fi
+        install -m644 "$root/vpnrank.svg" "$icons/vpnrank.svg"
+        /usr/bin/python3 - "$root/local.vpnrank.Desktop.desktop" "$dest" "$data" <<'PY'
+from pathlib import Path
+import sys
+source, executable, data = sys.argv[1:]
+escaped = "".join("\\" + c if c in '\\"$`' else c for c in executable)
+command = escaped.replace("\\", "\\\\").replace("%", "%%")
+entry = Path(source).read_text().replace("Exec=vpnrank", f'Exec="{command}"')
+Path(data, "applications/local.vpnrank.AppImage.desktop").write_text(entry)
+PY
+        echo "Installed VPNRank in your applications menu."
+        exit 0 ;;
+    --cli) shift; exec /usr/bin/python3 "$lib/vpn" "$@" ;;
+esac
+exec /usr/bin/python3 "$lib/desktop.py" "$@"

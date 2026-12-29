@@ -1,0 +1,56 @@
+namespace vpnrank
+
+priv struct ResultRow {
+    name: str
+    score: u64
+}
+
+// Each sample is kbps:TCP-milliseconds. Failed transfers count as zero.
+priv fn score(samples: Vec<str>) -> u64 {
+    if samples.is_empty() || samples.len() > 100 { return 0 }
+    let speeds: Vec<u64> = []
+    let worst: u64 = 0
+    for sample in samples {
+        let pair = sample.split(":")
+        if pair.len() != 2 { return 0 }
+        let rate = std.num.parse_u64(pair[0]) ?? 0
+        let delay = std.num.parse_u64(pair[1]) ?? 60000
+        if rate > 100000000 || delay > 60000 { return 0 }
+        if rate > 0 {
+            speeds.push(rate)
+            if delay > worst { worst = delay }
+        }
+    }
+    let n = speeds.len()
+    if n == 0 { return 0 }
+    speeds.sort_by_key { x => x }
+    // Weight the slowest run and lower median equally. Penalize missed probes twice.
+    let base = (speeds[0] + speeds[(n - 1) / 2]) / 2
+    base * n * n * 300 / samples.len() / samples.len() / (300 + worst)
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(1048576)?.to_str()?
+        let rows: Vec<ResultRow> = []
+        for line in input.lines() {
+            let parts = line.split("\t")
+            if parts.len() == 2 {
+                rows.push(ResultRow { name: parts[0].clone(), score: score(parts[1].split(" ")) })
+            }
+        }
+        rows.sort_by_key { row => std.u64.MAX - row.score }
+        for row in rows {
+            std.sys.Stdio.write_out("${row.name}\t${row.score}\n")?
+        }
+    }
+}
+
+test "prefer steady transfers to spikes" {
+    assert score(["4000:100","4000:100","4000:100"]) > score(["100:100","4000:100","90000:100"])
+}
+test "timeouts and latency reduce rank" {
+    assert score(["4000:100","0:0"]) < score(["4000:200","4000:200"])
+    assert score(["4000:100"]) > score(["4000:300"])
+    assert score(["0:0"]) == 0
+}

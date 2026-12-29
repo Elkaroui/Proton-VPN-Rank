@@ -1,0 +1,29 @@
+window, .shell, .shell viewport, .shell list { background:#10151e; color:#ecf2fc; }
+.shell {font-family: "Inter", "Noto Sans", sans-serif; font-size:14px;}
+.shell label {color:#dfe8f5;}
+.shell .brand { font-size:23px; font-weight:800; letter-spacing:-0.7px; }
+.shell .muted, .shell .small {color:#a0afc5; font-size:12px;}
+.shell .caption {color:#98aac2; font-size:11px; font-weight:700; letter-spacing:1.2px;}
+.shell .metric {font-size:21px; font-weight:700;}
+.shell .green {color:#61e3c1;}
+.shell .card {background:#1a2331; border:1px solid #2a3749; border-radius:14px; padding:16px 20px;}
+.shell .primarycard {background:#153035; border-color:#245352;}
+.shell button,.shell entry,.shell combobox button {background:#202c3e; color:#ecf2fc; border:1px solid #334158; box-shadow:none; text-shadow:none; border-radius:8px; padding:7px 12px; min-height:19px;}
+.shell button:hover {background:#304056;}
+.shell button:disabled, .shell checkbutton:disabled {opacity:0.45;}
+.shell button.accent {background:#60e0bf; border-color:#60e0bf;}
+.shell button.accent label {color:#102726; font-weight:700;}
+.shell button.accent:hover {background:#8decd1;}
+.shell button.danger label {color:#ffa2a6;}
+.shell row {padding:9px 10px; border-bottom:1px solid #232d3b;}
+.shell row:hover {background:#192335;}
+.shell .head {background:#192331; padding:9px 10px 9px 16px; border-radius:8px 8px 0 0;}
+.shell button.star {background:none; border:none; padding:2px; font-size:19px;}
+.shell button.star label {color:#f3c973;}
+.shell button.connect {padding:4px 8px; background:#183639; border-color:#275051;}
+.shell button.connect label {color:#7ce5cb; font-weight:600;}
+.shell .city {font-size:14px; font-weight:700;}
+.shell .footer {padding:10px 14px; background:#192331; border-radius:10px;}
+.shell textview text {background:#0c1017; color:#cddaf0; font-family:monospace; font-size:12px;}
+.shell progressbar trough {background:#28364b; border:none; min-height:5px;}
+.shell progressbar progress {background:#60e0bf; min-height:5px; border:none;}

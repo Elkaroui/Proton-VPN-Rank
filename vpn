@@ -1,0 +1,1025 @@
+#!/usr/bin/env python3
+"""Compare Proton VPN connections on Linux."""
+
+import argparse
+import fcntl
+import json
+import os
+import random
+import re
+import statistics
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+
+import records
+from history import recent
+
+ROOT = Path(__file__).resolve().parent
+CACHE = Path.home() / ".cache/Proton/VPN/serverlist.json"
+STATE = Path.home() / ".local/state/vpnrank"
+FALLBACK = "ch-uk-02.protonvpn.udp"
+
+
+def style(text, color="36"):
+    if (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.getenv("TERM") != "dumb"
+    ):
+        return f"\033[1;{color}m{text}\033[0m"
+    return text
+
+
+def stage(label, text, color="36"):
+    print(style(f"  {label:<10}", color), text, flush=True)
+
+
+def control(samples, prompt):
+    from udp import CONTROL, SWISS, UDP, password_prompt
+
+    backend = UDP(FALLBACK, CACHE)
+    working, _ = recent()
+    remote = next((x for x in working if x in backend.remotes()), SWISS)
+    backend.control_remote = remote
+    backend.endpoint(CONTROL)
+    original = tunnel()
+    if run("nmcli", "-g", "GENERAL.STATE", "con", "show", FALLBACK) != "activated":
+        raise RuntimeError(
+            "Connect the original Swiss profile before running the control."
+        )
+    dev = json.loads(run("ip", "-j", "route", "get", remote.split(":")[0]))[0]["dev"]
+    if dev == original:
+        raise RuntimeError(
+            "Swiss endpoint routes through the current VPN. Skipping nested test."
+        )
+    stage("01 / 03", f"Swiss control  ·  {CONTROL}  ·  UDP {remote}")
+    secret = None if prompt else backend.saved_password()
+    if secret:
+        stage("PROFILE", "Using saved OpenVPN credentials")
+    else:
+        secret = password_prompt()
+    stage("02 / 03", "Checking a second OpenVPN login")
+    start = time.monotonic()
+    with backend.trial(CONTROL, secret):
+        stage("PASS", f"Authenticated in {time.monotonic() - start:.1f}s", "32")
+    if tunnel() != original:
+        raise RuntimeError("Original tunnel changed. Skipping benchmark.")
+    stage("03 / 03", f"Benchmarking original tunnel  ·  {original}")
+    report({"current": measure(samples)})
+
+
+def run(*args, timeout=25):
+    p = sp.run(
+        args,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=dict(os.environ, LC_ALL="C", NO_COLOR="1"),
+    )
+    if p.returncode:
+        raise RuntimeError((p.stderr or p.stdout).strip()[:400] or f"{args[0]} failed")
+    return p.stdout.strip()
+
+
+def candidates(count, skip=None, outside=False, countries=None, *, quick=None):
+    if not CACHE.exists():
+        raise RuntimeError(
+            "No Proton catalog. Sign in and refresh the official client first."
+        )
+    data = json.loads(CACHE.read_text())
+    print(
+        f"Proton catalog age {(time.time() - CACHE.stat().st_mtime) / 60:.0f} min. Loads are estimates."
+    )
+    groups = {}
+    for s in data["LogicalServers"]:
+        if (
+            (countries and s["ExitCountry"] not in countries)
+            or (outside and "CH" in (s["EntryCountry"], s["ExitCountry"]))
+            or s["Status"] != 1
+            or s["Tier"] > data["MaxTier"]
+            or s["Features"] & 3
+            or not re.fullmatch(r"[A-Z]{2}(?:-[A-Z0-9]+)?#\d+", s["Name"])
+        ):
+            continue
+        groups.setdefault(s["ExitCountry"], []).append(s)
+    preferred = ["JP", "SG", "HK", "TW", "KR", "TH", "MY", "VN", "US", "AU", "GB", "CH"]
+    rest = sorted(set(groups) - set(preferred))
+    random.shuffle(rest)
+    order = preferred + rest
+    chosen = []
+    seen = set(skip or ())
+    if quick is not None:
+        previous, misses = records.login_history(quick)
+        by_name = {s["Name"]: s for pool in groups.values() for s in pool}
+        for name, ip in previous:
+            server = by_name.get(name)
+            if not server or ip in seen:
+                continue
+            current = next(
+                (node["EntryIP"] for node in server["Servers"] if node["Status"] == 1),
+                None,
+            )
+            if ip != current:
+                continue
+            chosen.append(name)
+            seen.add(ip)
+            print(
+                f"{name:14} {server['City'] or server['ExitCountry']:20} {server['Load']}%  ·  previous login"
+            )
+            if len(chosen) >= min(count, 3):
+                break
+        seen.update(misses)
+    for pool in groups.values():
+        random.shuffle(pool)
+        pool.sort(key=lambda s: s["Load"])
+    while len(chosen) < count:
+        before = len(chosen)
+        for region in order:
+            pool = groups.get(region, [])
+            while pool:
+                s = pool.pop(random.randrange(min(8, len(pool))))
+                addresses = {x["EntryIP"] for x in s["Servers"]}
+                if addresses and not seen.intersection(addresses):
+                    seen.update(addresses)
+                    chosen.append(s["Name"])
+                    print(f"{s['Name']:14} {s['City'] or region:20} {s['Load']}%")
+                    break
+            if len(chosen) == count:
+                break
+        if before == len(chosen):
+            break
+    if not chosen:
+        raise RuntimeError("No suitable servers in cache.")
+    return chosen
+
+
+def tunnel():
+    route = run("ip", "-j", "-4", "route", "get", "1.1.1.1")
+    dev = json.loads(route)[0]["dev"]
+    if not re.fullmatch(r"tun\d+|proton\d+|wg\d+|pvpn\w*", dev):
+        raise RuntimeError(f"No recognized VPN route ({dev}). Skipping download.")
+    return dev
+
+
+def probe(dev):
+    if tunnel() != dev:
+        raise RuntimeError("Tunnel changed")
+    out = run(
+        "curl",
+        "-q",
+        "-4",
+        "--noproxy",
+        "*",
+        "--interface",
+        "if!" + dev,
+        "-fsS",
+        "--max-time",
+        "12",
+        "-o",
+        "/dev/null",
+        "-w",
+        "%{http_code} %{size_download} %{speed_download} %{time_connect} %{time_namelookup}",
+        "https://speed.cloudflare.com/__down?bytes=2000000",
+        timeout=16,
+    )
+    code, size, rate, connect, dns = out.split()
+    if code != "200" or int(size) != 2000000 or tunnel() != dev:
+        raise RuntimeError("Incomplete transfer or changed route")
+    return int(float(rate) * 0.008), max(0, round(1000 * (float(connect) - float(dns))))
+
+
+def measure(n):
+    dev = tunnel()
+    samples = []
+    for i in range(n):
+        try:
+            rate, ms = probe(dev)
+            stage(f"{i + 1} / {n}", f"{rate / 1000:6.2f} Mbps   ·   TCP {ms} ms", "32")
+            samples.append([rate, ms])
+        except (RuntimeError, sp.TimeoutExpired) as e:
+            stage("MISSED", str(e), "33")
+            samples.append([0, 0])
+        if i + 1 < n:
+            time.sleep(1)
+    return samples
+
+
+def report(rows, udp=False):
+    measured = {}
+    for name, values in rows.items():
+        if isinstance(values, str):
+            print(f"{name:15} {values} (no speed measurement)")
+        elif not any(v for v, t in values):
+            print(f"{name:15} No successful transfer (speed unknown)")
+        else:
+            measured[name] = values
+    if not measured:
+        print("No usable speed measurements.")
+        return None
+    rows = measured
+    ranked = records.scores(rows)
+    width = max(15, max(map(len, rows)))
+    print(style(f"\n{'Server':{width}} OK       Median Mbps   Worst TCP   Score"))
+    best = None
+    for name, score in ranked:
+        values = rows[name]
+        ok = [(v, t) for v, t in values if v]
+        speed = statistics.median(v for v, t in ok) / 1000 if ok else 0
+        delay = str(max(t for v, t in ok)) + " ms" if ok else "-"
+        print(
+            f"{name:{width}} {len(ok)}/{len(values)}      {speed:8.2f}   {delay:>9}   {score}"
+        )
+        if best is None and int(score) and len(ok) == len(values):
+            best = name
+    if best and best.startswith("CH-UK#2@"):
+        print(f"Use winner: ./vpn swiss --switch --hold {best.split('@')[1]}")
+        return best
+    if best and "#" in best:
+        if udp and "@" in best:
+            print(f"Use winner: ./vpn use --switch '{best}'")
+            return best
+        if udp:
+            print(f"Use winner: ./vpn test --switch --udp --hold '{best}'")
+            return best
+        print(f"Best complete run: protonvpn connect '{best}'")
+    elif not best:
+        print("No candidate completed every transfer.")
+    return best
+
+
+def save(rows, udp=False, batch=None):
+    tmp = STATE / "last.tmp"
+    tmp.write_text(
+        json.dumps({"mode": "udp" if udp else "cli", "rows": rows, "batch": batch})
+    )
+    tmp.replace(STATE / "last.json")
+
+
+def status():
+    return run("protonvpn", "status")
+
+
+def active_vpns():
+    return [
+        line
+        for line in run(
+            "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"
+        ).splitlines()
+        if line.endswith((":vpn", ":wireguard", ":tun"))
+        and not re.fullmatch(r"tun[0-9]+:tun", line)
+    ]
+
+
+def recover(backend=None, password=None, *, switch=False):
+    from udp import UDP
+
+    active = active_vpns()
+    if active and not switch:
+        stage("KEEP", "Existing VPN active. No switch.")
+        return
+    if active and active != [FALLBACK + ":vpn"]:
+        raise RuntimeError("Another VPN is active. Leaving it alone.")
+    backend = backend or UDP(FALLBACK, CACHE)
+    names = records.choices(backend, recent()[0])
+    password = password or backend.saved_password()
+    if not password or not names:
+        if active:
+            raise RuntimeError(
+                "No saved password or verified candidates. Leaving VPN active."
+            )
+        return restore()
+    connected = False
+    try:
+        if active:
+            stage(
+                "SWITCH", "Traffic may use the regular network while switching.", "33"
+            )
+            run("nmcli", "connection", "down", FALLBACK)
+        for name in names[:5]:
+            if active_vpns():
+                stage("KEEP", "Another connection appeared. Stopping.")
+                connected = True
+                return
+            stage("RECOVER", name)
+            try:
+                with backend.trial(name, password, keep=True):
+                    dev = tunnel()
+                    rate, ms = probe(dev)
+                connected = True
+                stage("ONLINE", f"{name}  ·  {rate / 1000:.2f} Mbps  ·  {ms} ms", "32")
+                return
+            except (RuntimeError, sp.TimeoutExpired) as exc:
+                stage("RETRY", str(exc), "33")
+    finally:
+        if not connected:
+            restore()
+
+
+def restore():
+    if not active_vpns():
+        run("nmcli", "--wait", "90", "connection", "up", FALLBACK, timeout=95)
+        tunnel()
+
+
+def sweep(names, n, udp=False, hold=False, saved=False):
+    if udp:
+        from udp import UDP, password_prompt
+
+        backend = UDP(FALLBACK, CACHE)
+        for name in names:
+            backend.endpoint(name)
+        password = backend.saved_password() if saved else None
+        if password:
+            stage("PROFILE", "Using saved OpenVPN credentials")
+        else:
+            password = password_prompt()
+    else:
+        backend = None
+
+    if not udp and "Status: Disconnected" not in status():
+        raise RuntimeError("Disconnect the existing Proton CLI session first.")
+    if not udp:
+        run("protonvpn", "info")  # Confirm login before touching the manual tunnel.
+    active = run(
+        "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"
+    ).splitlines()
+    manual = FALLBACK + ":vpn" in active
+    if any(
+        x.endswith((":vpn", ":wireguard")) and x != FALLBACK + ":vpn" for x in active
+    ):
+        raise RuntimeError("Another VPN is active. Leaving it alone.")
+    print(
+        "Switching VPNs. Other applications may use the regular network between trials.",
+        flush=True,
+    )
+    rows = {}
+    consecutive = 0
+    try:
+        if manual:
+            run("nmcli", "connection", "down", FALLBACK)
+        for index, name in enumerate(names, 1):
+            if udp and len(rows) and active_vpns():
+                stage("STOP", "A VPN appeared. Leaving it active.", "33")
+                break
+            stage("CONNECT", f"{index}/{len(names)}  ·  {name}")
+            rows[name] = "Interrupted"
+            try:
+                if backend:
+                    with backend.trial(name, password):
+                        rows[name] = measure(n)
+                        if hold and any(rate for rate, ms in rows[name]):
+                            print(
+                                "Connected. Press Ctrl+C to end this session and restore the previous profile.",
+                                flush=True,
+                            )
+                            while True:
+                                time.sleep(10)
+                                tunnel()
+                else:
+                    run("protonvpn", "connect", name, timeout=45)
+                    if f"Server: {name} " not in status():
+                        raise RuntimeError("Could not confirm requested server")
+                    rows[name] = measure(n)
+            except (RuntimeError, sp.TimeoutExpired) as e:
+                if isinstance(rows[name], str):
+                    rows[name] = (
+                        "Setup timed out"
+                        if isinstance(e, sp.TimeoutExpired)
+                        or "timeout expired" in str(e).lower()
+                        else "Connection failed"
+                    )
+                stage("FAILED", str(e), "31")
+            finally:
+                try:
+                    if not udp:
+                        run("protonvpn", "disconnect")
+                except RuntimeError:
+                    if "Status: Disconnected" not in status():
+                        raise
+                finally:
+                    save(rows, udp)
+                    if backend:
+                        records.remember(
+                            {name: rows[name]}, ips={name: backend.endpoint(name)}
+                        )
+            consecutive = consecutive + 1 if isinstance(rows[name], str) else 0
+            if manual and consecutive >= 2:
+                stage(
+                    "STOP", "Two consecutive connection failures. Restoring now.", "33"
+                )
+                break
+    finally:
+        if manual and not active_vpns():
+            print("Restoring", FALLBACK, flush=True)
+            try:
+                run("nmcli", "--wait", "90", "connection", "up", FALLBACK, timeout=95)
+            except (RuntimeError, sp.TimeoutExpired):
+                stage(
+                    "FALLBACK",
+                    "Randomized profile failed. Trying ranked endpoints.",
+                    "33",
+                )
+                recover()
+    report(rows, udp)
+
+
+def acquire(lock, timeout=12):
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                raise RuntimeError(
+                    "VPNRank is busy with another check or switch. Try again once it finishes."
+                ) from None
+            time.sleep(0.2)
+
+
+def starting_connection():
+    active = active_vpns()
+    if active and (
+        len(active) != 1
+        or not (
+            active[0] == FALLBACK + ":vpn"
+            or active[0].startswith("VPNRank-")
+            and active[0].endswith(":vpn")
+        )
+    ):
+        raise RuntimeError("Unrelated VPN active. Leaving it alone.")
+    connection = None
+    if active:
+        # Use the active UUID, since nmcli escapes colons in displayed names.
+        rows = run(
+            "nmcli", "-t", "-f", "NAME,TYPE,UUID", "connection", "show", "--active"
+        ).splitlines()
+        matches = [
+            r.rsplit(":", 1)[1] for r in rows if r.rsplit(":", 1)[0] == active[0]
+        ]
+        if len(matches) != 1:
+            raise RuntimeError("Active VPN changed. Switch cancelled.")
+        connection = matches[0]
+    return connection
+
+
+def disconnect_profile(uid):
+    import monitor
+
+    if not uid or starting_connection() != uid:
+        raise RuntimeError("The active VPN changed. Disconnect cancelled.")
+    command = run(
+        "systemctl", "--user", "show", monitor.UNIT, "--property=ExecStart", "--value"
+    )
+    if "--recover" in command:
+        monitor.service("stop", False)
+    if starting_connection() != uid:
+        raise RuntimeError("The active VPN changed. Disconnect cancelled.")
+    run("nmcli", "connection", "down", "uuid", uid)
+    stage("OFFLINE", "VPN disconnected")
+
+
+def checked_switch(backend, secret, pinned, samples):
+    connection = starting_connection()
+    online = False
+    try:
+        if connection:
+            stage(
+                "SWITCH", "Regular traffic may be exposed during the transition.", "33"
+            )
+            run("nmcli", "connection", "down", "uuid", connection)
+        with backend.trial(pinned, secret, keep=True):
+            values = measure(samples)
+            if not any(v for v, t in values):
+                raise RuntimeError("No successful transfer.")
+        online = True
+        records.remember({pinned: values}, ips={pinned: backend.endpoint(pinned)})
+        stage("ONLINE", pinned, "32")
+        report({pinned: values}, True)
+    finally:
+        if connection and not online and not active_vpns():
+            recover(backend, secret)
+
+
+def select_results(available, ids, all_results):
+    table = {number: server for number, server, _ in available}
+    if all_results and ids:
+        raise RuntimeError("Use either IDs or --all.")
+    selected = list(table) if all_results else list(dict.fromkeys(ids))
+    if not selected:
+        raise RuntimeError(
+            "Choose IDs from ./vpn found or use --all with saved results."
+        )
+    missing = [str(number) for number in selected if number not in table]
+    if missing:
+        raise RuntimeError(
+            "Unavailable or expired IDs: " + ", ".join(missing) + ". Run ./vpn found"
+        )
+    return [(number, table[number]) for number in selected]
+
+
+def resume_plan(saved, available):
+    if saved.get("mode") != "udp" or not saved.get("rows"):
+        raise RuntimeError("No saved UDP comparison to resume.")
+    rows = saved["rows"]
+    batch = saved.get("batch")
+    if batch:
+        pairs = batch["targets"]
+        samples = batch["samples"]
+    else:
+        # Older --all runs stored results only. Infer missing IDs from current successes.
+        pairs = [(i, name) for i, name, _ in available]
+        samples = next((len(v) for v in rows.values() if isinstance(v, list) and v), 3)
+        stage(
+            "LEGACY", "Using currently available IDs absent from the saved comparison."
+        )
+    return [(i, name) for i, name in pairs if name not in rows], samples, rows
+
+
+def batch_speed(backend, selected, samples, previous=None):
+    from preflight import login, uplink
+    from udp import password_prompt
+
+    original = starting_connection()
+    dev = uplink()
+    secret = backend.saved_password() or password_prompt()
+    rows = dict(previous or {})
+    batch = {"targets": selected, "samples": samples}
+    ready = []
+    # Keep the existing route while verifying saved logins. An explicit rejection stops here.
+    for index, (number, pinned) in enumerate(selected, 1):
+        ip = backend.endpoint(pinned)
+        port = int(pinned.rsplit(":", 1)[1])
+        stage("RECHECK", f"{index}/{len(selected)}  ID {number}  {pinned}")
+        if login(backend, secret, dev, ip, (port,)):
+            ready.append((number, pinned))
+        else:
+            rows[pinned] = "Precheck failed"
+            stage("SKIP", pinned, "33")
+            save(rows, True, batch)
+    if not ready:
+        report(rows, True)
+        return
+    if starting_connection() != original:
+        raise RuntimeError("Active VPN changed during prechecks. Switch cancelled.")
+    failures = 0
+    try:
+        if original:
+            stage("SWITCH", "Regular traffic may be exposed between tests.", "33")
+            run("nmcli", "connection", "down", "uuid", original)
+        for index, (number, pinned) in enumerate(ready, 1):
+            if active_vpns():
+                stage("STOP", "Another VPN is active. Leaving it alone.", "33")
+                break
+            stage("MEASURE", f"{index}/{len(ready)}  ID {number}  {pinned}")
+            try:
+                with backend.trial(pinned, secret):
+                    values = measure(samples)
+                rows[pinned] = values
+                failures = 0 if any(rate for rate, _ in values) else failures + 1
+            except (RuntimeError, sp.TimeoutExpired) as exc:
+                rows[pinned] = "Connection failed"
+                failures += 1
+                stage("FAILED", str(exc), "31")
+            save(rows, True, batch)
+            records.remember(
+                {pinned: rows[pinned]}, ips={pinned: backend.endpoint(pinned)}
+            )
+            if failures >= 2:
+                stage("STOP", "Two consecutive failures. Ending batch.", "33")
+                break
+    finally:
+        if original and not active_vpns():
+            stage("RESTORE", "Reconnecting the starting profile")
+            try:
+                backend.activate(original, secret)
+                tunnel()
+            except (RuntimeError, sp.TimeoutExpired):
+                stage("FALLBACK", "Restoration failed. Trying ranked recovery.", "33")
+                recover(backend, secret)
+    report(rows, True)
+    pending = sum(name not in rows for _, name in selected)
+    if pending:
+        stage(
+            "PENDING",
+            f"{pending} untested. Continue with ./vpn speed --resume --switch",
+        )
+
+
+def precheck(args):
+    from contextlib import closing
+
+    from preflight import completed_logins, uplink
+    from udp import UDP, password_prompt
+
+    backend = UDP(FALLBACK, CACHE)
+    dev = uplink()
+    explicit = [args.server] if args.cmd == "use" else args.servers
+    if len(explicit) > 30:
+        raise RuntimeError("Use up to 30 named candidates per batch.")
+    names = explicit or candidates(
+        args.n, set(), args.outside, args.country, quick=args.quick
+    )
+    for name in names:
+        if not re.fullmatch(r"[A-Z]{2}(?:-[A-Z0-9]+)?#\d+(?:@[0-9.]+:\d+)?", name):
+            raise RuntimeError("Use a catalog name such as JP#448.")
+        if name == "CH-UK#2":
+            raise RuntimeError("Use ./vpn swiss for the Swiss control.")
+        backend.endpoint(name)
+    secret = backend.saved_password() or password_prompt()
+    stage(
+        "DIRECT",
+        f"OpenVPN logins via {dev}  ·  no tunnel or route changes during checks",
+    )
+    jobs = {}
+    defaults = (
+        (51820,) if getattr(args, "quick", False) else (51820, 1194, 80, 4569, 5060)
+    )
+    for name in names:
+        ip = backend.endpoint(name)
+        ports = (int(name.split(":")[-1]),) if "@" in name else defaults
+        jobs.setdefault((ip, ports), (name, ip, ports))
+    workers = min(len(jobs), getattr(args, "jobs", 1))
+    stage(
+        "CHECK",
+        f"{len(jobs)} distinct targets  ·  {workers} parallel  ·  Ctrl+C cancels",
+    )
+    started = time.monotonic()
+    hits = []
+    with closing(
+        completed_logins(backend, secret, dev, jobs.values(), workers)
+    ) as results:
+        for i, ((name, ip, ports), result) in enumerate(results, 1):
+            progress = f"{i}/{len(jobs)}"
+            if not result:
+                if len(ports) == 1:
+                    records.log_login(name.split("@")[0], ip, ports[0], False)
+                stage("NO LOGIN", f"{progress}  {name}", "33")
+                continue
+            port, elapsed = result
+            pinned = name.split("@")[0] + f"@{ip}:{port}"
+            backend.endpoint(pinned)
+            records.log_login(name.split("@")[0], ip, port, True)
+            stage("PASS", f"{progress}  {pinned}  ·  login {elapsed:.1f}s", "32")
+            if args.cmd == "use":
+                checked_switch(backend, secret, pinned, args.samples)
+                return
+            hits.append(pinned)
+            print(f"    ./vpn use --switch '{pinned}'", flush=True)
+    stage(
+        "FINISHED",
+        f"{len(hits)}/{len(jobs)} successful logins in {time.monotonic() - started:.1f}s. Connection unchanged.",
+    )
+    if args.cmd == "use":
+        raise RuntimeError("Precheck failed. No switch.")
+
+
+def country_codes(text):
+    codes = set(text.upper().split(","))
+    if not all(re.fullmatch("[A-Z]{2}", x) for x in codes):
+        raise argparse.ArgumentTypeError("Use two-letter country codes such as JP,SG")
+    return codes
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("login", help="Official interactive Proton sign-in").add_argument(
+        "username"
+    )
+    check = sub.add_parser(
+        "control", help="Check Swiss UDP login alongside your current manual VPN"
+    )
+    check.add_argument(
+        "--prompt",
+        action="store_true",
+        help="Test a pasted OpenVPN password instead of saved credentials",
+    )
+    check.add_argument(
+        "--samples", type=int, default=2, choices=range(2, 21), metavar="2..20"
+    )
+    swiss = sub.add_parser("swiss", help="List or compare working Swiss endpoints")
+    swiss.add_argument(
+        "--switch",
+        action="store_true",
+        help="Disconnect temporarily and benchmark the endpoints",
+    )
+    swiss.add_argument(
+        "--hold",
+        metavar="IP:PORT",
+        help="Keep a verified Swiss pair connected until Ctrl+C",
+    )
+    swiss.add_argument(
+        "--samples", type=int, default=3, choices=range(2, 21), metavar="2..20"
+    )
+    disconnect = sub.add_parser(
+        "disconnect", help="Disconnect a specific active VPNRank profile"
+    )
+    disconnect.add_argument("--uuid", required=True)
+    sub.add_parser("history", help="Persistent UDP rankings")
+    sub.add_parser("dashboard", help="Live terminal dashboard")
+    auto = sub.add_parser(
+        "auto", help="Connect the best saved candidate when disconnected"
+    )
+    auto.add_argument(
+        "--switch", action="store_true", help="Replace the active manual VPN"
+    )
+    mon = sub.add_parser("monitor", help="Background health checks")
+    mon.add_argument(
+        "action",
+        choices=["start", "status", "stop", "run"],
+        default="status",
+        nargs="?",
+    )
+    mon.add_argument(
+        "--recover",
+        action="store_true",
+        help="Reconnect after VPN loss, including intentional disconnects",
+    )
+    scan = sub.add_parser(
+        "scan", help="Check every distinct standard Proton address without switching"
+    )
+    found = sub.add_parser("found", help="Show numbered successful logins")
+    for command in (scan, found):
+        command.add_argument("--country", type=country_codes, metavar="JP,HK")
+        command.add_argument("--outside", action="store_true")
+    scan.add_argument(
+        "-j", "--jobs", type=int, default=5, choices=range(1, 11), metavar="1..10"
+    )
+    mode = scan.add_mutually_exclusive_group()
+    mode.add_argument("--fresh", action="store_true", help="Ignore one-hour cache")
+    mode.add_argument(
+        "--remaining",
+        action="store_true",
+        help="Only check addresses with no saved UDP 51820 result, regardless of age",
+    )
+    scan.add_argument(
+        "--full", action="store_true", help="Try alternate ports if UDP 51820 fails"
+    )
+    scan.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Count eligible addresses without logging in",
+    )
+    speed = sub.add_parser(
+        "speed", help="Benchmark saved IDs individually or as a batch"
+    )
+    speed.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue unfinished IDs and retain existing results",
+    )
+    speed.add_argument("ids", nargs="*", type=int, metavar="ID")
+    speed.add_argument(
+        "--all", action="store_true", help="Benchmark every recent successful login"
+    )
+    action = speed.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--switch",
+        action="store_true",
+        help="Allow VPN switches and possible direct traffic",
+    )
+    action.add_argument(
+        "--dry-run", action="store_true", help="Show selected IDs without connecting"
+    )
+    speed.add_argument(
+        "--samples", type=int, default=3, choices=range(2, 21), metavar="2..20"
+    )
+    verify = sub.add_parser(
+        "check", help="Direct OpenVPN login tests without switching"
+    )
+    verify.add_argument("--country", type=country_codes, metavar="JP,SG")
+    verify.add_argument("--outside", action="store_true")
+    verify.add_argument(
+        "-n", type=int, default=3, choices=range(1, 31), metavar="1..30"
+    )
+    verify.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        choices=range(1, 11),
+        default=4,
+        metavar="1..10",
+        help="Parallel login limit (default 4). Leave room for your active VPN and other devices.",
+    )
+    verify.add_argument(
+        "--quick",
+        action="store_true",
+        help="Try only UDP 51820 unless a port is explicitly pinned",
+    )
+    verify.add_argument("servers", nargs="*")
+    use = sub.add_parser("use", help="Precheck, switch and measure one candidate")
+    use.add_argument("server")
+    use.add_argument("--switch", action="store_true", required=True)
+    use.add_argument(
+        "--samples", type=int, default=3, choices=range(2, 21), metavar="2..20"
+    )
+    sub.add_parser("results", help="Last saved trial")
+    for cmd, helptext in [
+        ("list", "Suggest servers from local catalog"),
+        ("current", "Test current VPN without switching"),
+        ("test", "Switch VPNs and compare servers"),
+    ]:
+        a = sub.add_parser(cmd, help=helptext)
+        if cmd == "list":
+            a.add_argument("--country", type=country_codes, metavar="JP,SG")
+        if cmd != "current":
+            a.add_argument(
+                "--outside",
+                action="store_true",
+                help="Exclude Swiss entries and exits from automatic suggestions",
+            )
+            a.add_argument(
+                "-n", type=int, default=6, choices=range(1, 31), metavar="1..30"
+            )
+        if cmd != "list":
+            a.add_argument(
+                "--samples", type=int, default=3, choices=range(2, 21), metavar="2..20"
+            )
+        if cmd == "test":
+            a.add_argument(
+                "--saved",
+                action="store_true",
+                help="Use the saved NetworkManager password for UDP trials",
+            )
+            a.add_argument(
+                "--udp",
+                action="store_true",
+                help="Use the manual Proton OpenVPN template through NetworkManager",
+            )
+            a.add_argument(
+                "--hold",
+                action="store_true",
+                help="Keep one named UDP connection open until Ctrl+C",
+            )
+            a.add_argument("servers", nargs="*")
+            a.add_argument(
+                "--switch",
+                action="store_true",
+                required=True,
+                help="Allow disconnects and possible direct traffic between tests",
+            )
+    args = p.parse_args()
+    if args.cmd == "login":
+        os.execlp("protonvpn", "protonvpn", "signin", args.username)
+    print(style("VPNRank", "35"), " · ", args.cmd.upper())
+    if args.cmd == "list":
+        candidates(
+            args.n,
+            set() if args.country else records.failures() | recent()[1],
+            args.outside,
+            args.country,
+        )
+        return
+    if not os.access(ROOT / "rank", os.X_OK):
+        raise RuntimeError("Run blood build -o rank in the project first.")
+    if args.cmd == "results":
+        if not (STATE / "last.json").exists():
+            stage("EMPTY", "No speed tests yet. Run a test from the dashboard.")
+            return
+        saved = json.loads((STATE / "last.json").read_text())
+        report(saved.get("rows", saved), saved.get("mode") == "udp")
+        return
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.cmd == "history":
+        report(records.leaderboard(), True)
+        return
+    if args.cmd == "dashboard":
+        import monitor
+
+        if not sys.stdout.isatty():
+            raise RuntimeError("Dashboard requires an interactive terminal.")
+        monitor.curses.wrapper(monitor.dashboard, active_vpns, tunnel)
+        return
+    if args.cmd == "monitor":
+        import monitor
+
+        if args.action == "run":
+            monitor.watch(active_vpns, tunnel, run, recover, args.recover)
+        else:
+            monitor.service(args.action, args.recover)
+        return
+    if args.cmd in ("scan", "found", "speed"):
+        import discovery
+        from udp import UDP
+
+        backend = UDP(FALLBACK, CACHE)
+        if args.cmd == "found":
+            discovery.show(backend, args.country, args.outside)
+            return
+        if args.cmd == "speed":
+            previous = None
+            if args.resume:
+                if args.ids or args.all:
+                    p.error("Use --resume alone without IDs or --all")
+                path = STATE / "last.json"
+                if not path.is_file():
+                    p.error("No saved batch")
+                snapshot = path.read_bytes()
+                selected, args.samples, previous = resume_plan(
+                    json.loads(snapshot), discovery.available(backend)
+                )
+                if not selected:
+                    stage("DONE", "No outstanding IDs. See ./vpn results")
+                    return
+                for _, name in selected:
+                    backend.endpoint(name)
+            else:
+                selected = select_results(
+                    discovery.available(backend), args.ids, args.all
+                )
+            stage(
+                "PLAN",
+                f"{len(selected)} servers  ·  {args.samples} samples each  ·  up to {2 * args.samples * len(selected)} MB of test downloads",
+            )
+            if args.dry_run:
+                for number, name in selected:
+                    print(f"{number:5}  {name}")
+                return
+            if len(selected) == 1 and not args.all and not args.resume:
+                args.server = selected[0][1]
+                args.cmd = "use"
+    lock_name = "check.lock" if args.cmd in ("check", "scan") else "lock"
+    with (STATE / lock_name).open("w") as lock:
+        acquire(lock)
+        if args.cmd == "disconnect":
+            disconnect_profile(args.uuid)
+        elif args.cmd == "speed":
+            with (STATE / "check.lock").open("w") as check_lock:
+                acquire(check_lock)
+                if args.resume and path.read_bytes() != snapshot:
+                    raise RuntimeError(
+                        "Saved batch changed. Check ./vpn results and retry."
+                    )
+                batch_speed(backend, selected, args.samples, previous)
+        elif args.cmd == "scan":
+            if args.remaining and args.full:
+                p.error("--remaining applies only to UDP 51820 checks")
+            discovery.scan(backend, args, stage)
+        elif args.cmd in ("check", "use"):
+            if args.cmd == "check" and args.servers and (args.country or args.outside):
+                p.error("Choose named servers or geographic filters")
+            precheck(args)
+        elif args.cmd == "auto":
+            recover(switch=args.switch)
+        elif args.cmd == "swiss":
+            from udp import UDP
+
+            backend = UDP(FALLBACK, CACHE)
+            working, _ = recent()
+            pairs = records.known(backend, working)
+            if not pairs:
+                raise RuntimeError("No successful Swiss endpoints logged in history.")
+            for pair in pairs:
+                stage("CONNECTED", f"{pair}  ·  saved success", "32")
+            if args.hold and (not args.switch or args.hold not in pairs):
+                p.error("Use --switch and a recently successful Swiss endpoint")
+            if args.switch:
+                chosen = [args.hold] if args.hold else pairs
+                sweep(
+                    ["CH-UK#2@" + x for x in chosen],
+                    args.samples,
+                    True,
+                    bool(args.hold),
+                    True,
+                )
+        elif args.cmd == "control":
+            control(args.samples, args.prompt)
+        elif args.cmd == "current":
+            report({"current": measure(args.samples)})
+        else:
+            skip = (
+                (recent()[1] | records.failures())
+                if args.udp and not args.servers
+                else set()
+            )
+            if skip:
+                stage("HISTORY", f"Excluding {len(skip)} recently timed-out IPs")
+            names = list(dict.fromkeys(args.servers)) or candidates(
+                args.n, skip, args.outside
+            )
+            if len(names) > 30 or any(
+                not re.fullmatch(r"[A-Z]{2}(?:-[A-Z0-9]+)?#\d+", x) for x in names
+            ):
+                p.error("Use up to 30 Proton names like JP#371")
+            if "CH-UK#2" in names and args.udp:
+                p.error("Use ./vpn swiss --switch for Swiss comparisons")
+            if args.outside and args.servers:
+                p.error("--outside selects automatic suggestions only")
+            if args.hold and (not args.udp or len(args.servers) != 1):
+                p.error("--hold needs --udp and exactly one named server")
+            if args.saved and not args.udp:
+                p.error("--saved requires --udp")
+            sweep(names, args.samples, args.udp, args.hold, args.saved)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, sp.SubprocessError, ValueError, KeyError) as e:
+        sys.exit(str(e))
