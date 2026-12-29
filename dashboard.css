@@ -1,5 +1,5 @@
 window, .shell, .shell viewport, .shell list {background:#121415; color:#f3f4ef;}
-.shell {font-family:"Inter","Noto Sans",sans-serif; font-size:14px;}
+.shell, .shell .logbox textview, .shell .logbox textview text {font-family:"Inter","Noto Sans",sans-serif; font-size:14px;}
 .shell label {color:#f1f2eb;}
 .shell .brand {font-size:21px; font-weight:800; letter-spacing:-0.7px;}
 .shell .muted, .shell .small {color:#a4aaa6; font-size:12px;}
@@ -45,7 +45,7 @@ window, .shell, .shell viewport, .shell list {background:#121415; color:#f3f4ef;
 .shell row.active-row button:disabled {opacity:1; border-color:transparent;}
 .shell row.active-row button.connect label {color:#78e1ad;}
 .shell .logbox {background:#181b1c; border:1px solid #303634; border-radius:10px; padding:3px;}
-.shell .logbox textview, .shell .logbox textview text {background:#181b1c; color:#d5ded9; font-family:"JetBrains Mono","DejaVu Sans Mono",monospace; font-size:13px;}
+.shell .logbox textview, .shell .logbox textview text {background:#181b1c; color:#d5ded9;}
 .shell .logbox textview text selection {background:#335776; color:white;}
 .shell.mini .brand {font-size:18px;}
 .shell.mini .hero {padding:12px;}

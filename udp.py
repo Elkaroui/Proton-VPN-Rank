@@ -12,6 +12,8 @@ from contextlib import contextmanager
 
 import dbus
 
+import provision
+
 CONTROL = "CH-UK#2"
 SWISS = "62.169.136.133:4569"
 NM = "org.freedesktop.NetworkManager"
@@ -20,32 +22,64 @@ SETTINGS = "/org/freedesktop/NetworkManager/Settings"
 
 class UDP:
     control_remote = SWISS
+    standalone = False
+    imported_ports = None
 
     def __init__(self, template, cache):
         self.bus = dbus.SystemBus()
         self.manager = dbus.Interface(
             self.bus.get_object(NM, SETTINGS), NM + ".Settings"
         )
-        for path in self.manager.ListConnections():
-            cfg = self.profile(path).GetSettings()
-            if cfg["connection"]["id"] == template:
-                self.template = self.profile(path)
-                self.cfg = cfg
-                break
+        self.standalone = provision.SETUP.is_file()
+        if self.standalone:
+            catalog = json.loads(provision.SETUP.read_text())
+            self.identifier = catalog["Profile"]
+            location = provision.folder(catalog)
+            if not all((location / name).is_file() for name in ("ca.crt", "tls.key")):
+                raise provision.SetupRequired(
+                    "OpenVPN template files missing. Run setup again."
+                )
+            if catalog["Source"] == "Imported profile":
+                self.imported_ports = catalog["Remotes"]
+            self.cfg = {
+                "vpn": {
+                    "data": {
+                        "ca": str(location / "ca.crt"),
+                        "tls-crypt": str(location / "tls.key"),
+                        "remote-cert-tls": "server",
+                        "connection-type": "password",
+                        "cipher": "AES-256-GCM",
+                        "dev": "tun",
+                        "reneg-seconds": "0",
+                        "mssfix": "0",
+                        "tunnel-mtu": "1500",
+                        "password-flags": "2",
+                    }
+                }
+            }
         else:
-            raise RuntimeError(f"Import the Proton OpenVPN UDP profile as {template} in NetworkManager.")
-        vpn = self.cfg["vpn"]
-        data = vpn["data"]
-        if (
-            vpn["service-type"] != NM + ".openvpn"
-            or data.get("remote-cert-tls") != "server"
-            or not all(data.get(k) for k in ("ca", "tls-crypt", "username"))
-            or data.get("proto-tcp") == "yes"
-        ):
-            raise RuntimeError(
-                "Expected Proton UDP template with CA and server verification"
-            )
-        catalog = json.loads(cache.read_text())
+            for path in self.manager.ListConnections():
+                cfg = self.profile(path).GetSettings()
+                if cfg["connection"]["id"] == template:
+                    self.template = self.profile(path)
+                    self.cfg = cfg
+                    break
+            else:
+                raise provision.SetupRequired(
+                    "Open VPNRank and run OpenVPN setup."
+                )
+            vpn = self.cfg["vpn"]
+            data = vpn["data"]
+            if (
+                vpn["service-type"] != NM + ".openvpn"
+                or data.get("remote-cert-tls") != "server"
+                or not all(data.get(k) for k in ("ca", "tls-crypt", "username"))
+                or data.get("proto-tcp") == "yes"
+            ):
+                raise provision.SetupRequired(
+                    "Expected Proton UDP template with CA and server verification"
+                )
+            catalog = json.loads(cache.read_text())
         self.servers = {
             s["Name"]: s
             for s in catalog["LogicalServers"]
@@ -60,6 +94,10 @@ class UDP:
         )
 
     def saved_password(self):
+        if self.standalone:
+            username, password = provision.keyring(self.identifier, "read")
+            self.cfg["vpn"]["data"]["username"] = username
+            return password
         try:
             secret = self.template.GetSecrets("vpn")["vpn"]["secrets"]["password"]
         except (dbus.DBusException, KeyError):
@@ -67,6 +105,8 @@ class UDP:
         return str(secret) if secret else None
 
     def remotes(self):
+        if self.standalone:
+            return []
         return [s.strip() for s in self.cfg["vpn"]["data"]["remote"].split(",")]
 
     def endpoint(self, name):
@@ -76,6 +116,10 @@ class UDP:
             if (
                 base == CONTROL
                 or port not in {"51820", "1194", "80", "4569", "5060"}
+                or (
+                    self.imported_ports
+                    and int(port) not in self.imported_ports.get(ip, [])
+                )
                 or not any(
                     node["EntryIP"] == ip and node["Status"] == 1
                     for node in self.servers.get(base, {}).get("Servers", [])
@@ -103,7 +147,26 @@ class UDP:
 
     def configure(self, name):
         ip = self.endpoint(name)
-        cfg = self.template.GetSettings()
+        if self.standalone:
+            data = self.cfg["vpn"]["data"]
+            if "username" not in data:
+                self.saved_password()
+            cfg = dbus.Dictionary(
+                {
+                    "vpn": dbus.Dictionary(
+                        {
+                            "service-type": NM + ".openvpn",
+                            "data": dbus.Dictionary(data, signature="ss"),
+                        },
+                        signature="sv",
+                    ),
+                    "ipv4": dbus.Dictionary({"method": "auto"}, signature="sv"),
+                    "ipv6": dbus.Dictionary({"method": "auto"}, signature="sv"),
+                },
+                signature="sa{sv}",
+            )
+        else:
+            cfg = self.template.GetSettings()
         uid = str(uuid.uuid4())
         cfg["connection"] = dbus.Dictionary(
             {
@@ -128,8 +191,13 @@ class UDP:
                 settings["ignore-auto-dns"] = dbus.Boolean(True)
                 settings["route-table"] = dbus.UInt32(47891)
         else:
+            ports = (
+                self.imported_ports[ip] if self.imported_ports else (51820, 1194, 80)
+            )
             data["remote"] = (
-                name.split("@")[1] if "@" in name else f"{ip}:51820, {ip}:1194, {ip}:80"
+                name.split("@")[1]
+                if "@" in name
+                else ", ".join(f"{ip}:{port}" for port in ports)
             )
         data.pop("remote-random", None)
         data["connect-timeout"] = "8"

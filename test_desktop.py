@@ -12,6 +12,10 @@ import desktop as ui
 
 @unittest.skipUnless(ui.Gdk.Screen.get_default(), "Requires a graphical session")
 class DashboardTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ui.theme()
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -73,6 +77,24 @@ class DashboardTests(unittest.TestCase):
         self.wait(lambda: p.visible == {4})
         p.select_top()
         self.assertEqual(p.selected, {4})
+
+    def test_activity_uses_dashboard_font_and_aligned_columns(self):
+        p = self.panel
+        p.pages.set_visible_child_name("activity")
+        log_font = p.log.get_pango_context().get_font_description()
+        search_font = p.log_search.get_pango_context().get_font_description()
+        self.assertEqual(log_font.get_family(), search_font.get_family())
+        self.assertEqual(log_font.get_size(), search_font.get_size())
+        for title in ("Login", "Connected"):
+            p.record(ui.activity.Event("success", title, "Chicago"))
+        buf = p.log.get_buffer()
+        rows = buf.get_text(*buf.get_bounds(), False).splitlines()
+        positions = []
+        for index, row in enumerate(rows):
+            start = buf.get_iter_at_line_offset(index, row.index("Chicago"))
+            positions.append(p.log.get_iter_location(start).x)
+        self.assertEqual(len(positions), 2)
+        self.assertEqual(positions[0], positions[1])
 
     def test_follow_and_filter(self):
         p = self.panel
@@ -179,3 +201,56 @@ class DashboardTests(unittest.TestCase):
         with patch.object(p, "show_dashboard") as restore:
             p.tray_changed(False)
             restore.assert_called_once()
+
+    def test_setup_skips_file_only_when_detected(self):
+        parent = ui.Gtk.Window()
+        self.addCleanup(parent.destroy)
+        profile = ("ca", "key", {})
+        with patch.object(ui.provision, "detect_profile", return_value=profile):
+            wizard = ui.setup_dialog.Wizard(parent)
+        self.addCleanup(wizard.dialog.destroy)
+        self.assertEqual(wizard.pages.get_visible_child_name(), "login")
+        self.assertEqual(wizard.plan.get_active_id(), "auto")
+        self.assertFalse(wizard.password.get_visibility())
+        wizard.go_back()
+        self.assertEqual(wizard.pages.get_visible_child_name(), "file")
+        wizard.go_back()
+        self.assertEqual(wizard.pages.get_visible_child_name(), "login")
+        self.assertIs(wizard.profile, profile)
+        with patch.object(ui.provision, "detect_profile", return_value=None):
+            manual = ui.setup_dialog.Wizard(parent)
+        self.addCleanup(manual.dialog.destroy)
+        self.assertEqual(manual.pages.get_visible_child_name(), "file")
+        self.assertFalse(manual.back.get_visible())
+        manual.show_login(("ca", "key", {"8.8.8.8": [80]}))
+        self.assertEqual(manual.plan.get_active_id(), "free")
+        self.assertFalse(manual.plan.set_active_id("auto"))
+
+    def test_first_launch_offers_setup_once_and_allows_retry(self):
+        p = self.panel
+        with (
+            patch("desktop.setup_dialog.Wizard") as wizard,
+            patch.object(p, "launch") as launch,
+        ):
+            wizard.return_value.run.return_value = None
+            for _ in range(2):
+                p.loaded([], 0, ui.provision.SetupRequired("Missing profile"))
+            wizard.assert_called_once()
+            self.assertTrue(p.needs_setup)
+            self.assertEqual(p.scanbutton.get_label(), "Set up VPNRank")
+            p.scanbutton.clicked()
+            self.assertEqual(wizard.call_count, 2)
+            launch.assert_not_called()
+
+    def test_setup_finishes_without_connecting(self):
+        p = self.panel
+        with (
+            patch("desktop.setup_dialog.Wizard") as wizard,
+            patch.object(p, "launch") as launch,
+        ):
+            wizard.return_value.run.return_value = {"Source": "Imported profile"}
+            p.loaded([], 0, ui.provision.SetupRequired("Missing profile"))
+            self.wait(lambda: not p.loading)
+            self.assertFalse(p.needs_setup)
+            self.assertIn("Find servers", p.scanbutton.get_label())
+            launch.assert_not_called()

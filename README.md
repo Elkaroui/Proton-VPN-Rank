@@ -15,26 +15,34 @@ chmod +x VPNRank-x86_64.AppImage
 
 The installer copies the image to ~/Applications and adds a per-user menu entry. Repeat to update. Run as your regular desktop user.
 
-The AppImage bundles VPNRank and the compiled Blood ranking engine. It uses the system Python 3, GTK 3, D-Bus and NetworkManager. Use a recent Linux distribution with glibc 2.34 or newer, OpenVPN 2.6 with --bind-dev support, and a working desktop keyring. Example dependency commands follow.
+The AppImage bundles VPNRank and the compiled Blood ranking engine. It uses the system Python 3, GTK 3, D-Bus and NetworkManager. Use a recent Linux distribution with glibc 2.34 or newer, OpenVPN 2.6 with --bind-dev support, and a running Secret Service keyring such as GNOME Keyring. Example dependency commands follow.
 
 **Arch Linux**
 
 ```sh
-sudo pacman -S --needed python python-gobject dbus-python gtk3 networkmanager networkmanager-openvpn openvpn iproute2 curl
+sudo pacman -S --needed python python-gobject dbus-python gtk3 networkmanager networkmanager-openvpn openvpn iproute2 curl libsecret gnome-keyring
 ```
 
 **Ubuntu 24.04**
 
 ```sh
-sudo apt install python3 python3-gi python3-dbus gir1.2-gtk-3.0 network-manager network-manager-openvpn-gnome openvpn iproute2 curl
+sudo apt install python3 python3-gi python3-dbus gir1.2-gtk-3.0 network-manager network-manager-openvpn-gnome openvpn iproute2 curl gir1.2-secret-1 gnome-keyring
 ```
 
 ## First setup on each computer
 
-1. Sign in to the official Proton VPN Linux client and refresh its server list. VPNRank reads ~/.cache/Proton/VPN/serverlist.json. A connected Proton CLI session is optional. Changes to the client's cache format may affect compatibility.
-2. This version expects a specific template. Download the **CH-UK#2 Secure Core OpenVPN UDP** configuration from your Proton account. Your plan must include access to this profile. Import it into NetworkManager and name the connection exactly `ch-uk-02.protonvpn.udp`.
-3. Enter the separate OpenVPN username and password from Proton, save them for your user and test the connection in NetworkManager. Keep the imported certificate and TLS key files in place.
-4. Open VPNRank and click **Refresh**. No credentials, profiles or previous measurements are included in the download.
+**You can start disconnected.** VPNRank 0.3 needs no active VPN, Proton CLI sign-in, Swiss server or preconfigured NetworkManager profile.
+
+1. Open VPNRank. If you see **Proton OpenVPN settings detected**, skip straight to your credentials. VPNRank found a matching CA certificate and shared TLS key in the installed Proton Linux libraries and verified both fingerprints. It does not export a CLI session or read your Proton account password.
+2. If the libraries are missing or incompatible, choose one trusted [Proton Linux OpenVPN UDP profile](https://protonvpn.com/support/vpn-config-download) or a VPNRank `.ovpn` export from another computer. Click **Continue**. VPNRank checks the root certificate, copies the connection data into private local storage and ignores scripts. You can also choose **Import .ovpn instead** after automatic detection.
+3. Enter your separate [Proton OpenVPN username and password](https://protonvpn.com/support/login-problems) once in the window. VPNRank saves both in your desktop keyring. Automatic setup reads the plan from Proton’s cached server list when available. Choose **Paid plan** if you have Plus access and no cached plan. File import defaults to **Free servers**.
+4. Click **Finish setup → Open dashboard → Find servers**. Setup saves settings without connecting. The first scan checks your login. Choose **Connect** on a successful result.
+
+Automatic setup prefers the local Proton server list. If that list is unavailable, the optional [Gluetun server list](https://github.com/qdm12/gluetun-servers/blob/HEAD/pkg/servers/protonvpn.json) from GitHub supplies server addresses. VPNRank sends no VPN credentials to GitHub. The community list can lag behind Proton and has no live load data. **Refresh** rereads the local list or retries the enabled download. A failed refresh keeps the saved list.
+
+If neither source is reachable, import a UDP file and uncheck the download option. VPNRank can then check just the addresses and ports in that file. File import with downloads enabled tries Gluetun first and falls back to the file.
+
+Existing installations can keep using the original NetworkManager profile and Proton cache. **Settings → Connection → OpenVPN setup** switches to standalone mode or changes the profile, plan and credentials. The CLI shares the desktop configuration. The legacy Swiss control commands and official-client commands still require their original setup.
 
 ## Compare servers
 

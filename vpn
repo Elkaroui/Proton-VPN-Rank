@@ -13,11 +13,12 @@ import sys
 import time
 from pathlib import Path
 
+import provision
 import records
 from history import recent
 
 ROOT = Path(__file__).resolve().parent
-CACHE = Path.home() / ".cache/Proton/VPN/serverlist.json"
+CACHE = provision.SETUP if provision.SETUP.is_file() else provision.PROTON_CACHE
 STATE = Path.home() / ".local/state/vpnrank"
 FALLBACK = "ch-uk-02.protonvpn.udp"
 
@@ -86,13 +87,14 @@ def run(*args, timeout=25):
 
 def candidates(count, skip=None, outside=False, countries=None, *, quick=None):
     if not CACHE.exists():
-        raise RuntimeError(
-            "No Proton catalog. Sign in and refresh the official client first."
-        )
+        raise RuntimeError("No server list. Open VPNRank to run setup.")
     data = json.loads(CACHE.read_text())
-    print(
-        f"Proton catalog age {(time.time() - CACHE.stat().st_mtime) / 60:.0f} min. Loads are estimates."
-    )
+    source = data.get("Source", "Proton")
+    print(f"{source} catalog age {(time.time() - CACHE.stat().st_mtime) / 60:.0f} min.")
+
+    def load(server):
+        return f"{server['Load']}%" if server["Load"] is not None else "Load unknown"
+
     groups = {}
     for s in data["LogicalServers"]:
         if (
@@ -127,14 +129,14 @@ def candidates(count, skip=None, outside=False, countries=None, *, quick=None):
             chosen.append(name)
             seen.add(ip)
             print(
-                f"{name:14} {server['City'] or server['ExitCountry']:20} {server['Load']}%  ·  previous login"
+                f"{name:14} {server['City'] or server['ExitCountry']:20} {load(server)}  ·  previous login"
             )
             if len(chosen) >= min(count, 3):
                 break
         seen.update(misses)
     for pool in groups.values():
         random.shuffle(pool)
-        pool.sort(key=lambda s: s["Load"])
+        pool.sort(key=lambda s: s["Load"] or 0)
     while len(chosen) < count:
         before = len(chosen)
         for region in order:
@@ -145,7 +147,7 @@ def candidates(count, skip=None, outside=False, countries=None, *, quick=None):
                 if addresses and not seen.intersection(addresses):
                     seen.update(addresses)
                     chosen.append(s["Name"])
-                    print(f"{s['Name']:14} {s['City'] or region:20} {s['Load']}%")
+                    print(f"{s['Name']:14} {s['City'] or region:20} {load(s)}")
                     break
             if len(chosen) == count:
                 break
@@ -280,7 +282,7 @@ def recover(backend=None, password=None, *, switch=False):
     if active and not switch:
         stage("KEEP", "Existing VPN active. No switch.")
         return
-    if active and active != [FALLBACK + ":vpn"]:
+    if active and (provision.SETUP.is_file() or active != [FALLBACK + ":vpn"]):
         raise RuntimeError("Another VPN is active. Leaving it alone.")
     backend = backend or UDP(FALLBACK, CACHE)
     names = records.choices(backend, recent()[0])
@@ -320,6 +322,8 @@ def recover(backend=None, password=None, *, switch=False):
 
 def restore():
     if not active_vpns():
+        if provision.SETUP.is_file():
+            raise RuntimeError("No working saved connection. Run Find servers.")
         run("nmcli", "--wait", "90", "connection", "up", FALLBACK, timeout=95)
         tunnel()
 
@@ -346,6 +350,8 @@ def sweep(names, n, udp=False, hold=False, saved=False):
     active = run(
         "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"
     ).splitlines()
+    if provision.SETUP.is_file() and FALLBACK + ":vpn" in active:
+        raise RuntimeError("Manual VPN active. Leaving it alone.")
     manual = FALLBACK + ":vpn" in active
     if any(
         x.endswith((":vpn", ":wireguard")) and x != FALLBACK + ":vpn" for x in active
@@ -445,7 +451,7 @@ def starting_connection():
     if active and (
         len(active) != 1
         or not (
-            active[0] == FALLBACK + ":vpn"
+            (not provision.SETUP.is_file() and active[0] == FALLBACK + ":vpn")
             or active[0].startswith("VPNRank-")
             and active[0].endswith(":vpn")
         )
@@ -641,6 +647,8 @@ def precheck(args):
     for name in names:
         ip = backend.endpoint(name)
         ports = (int(name.split(":")[-1]),) if "@" in name else defaults
+        if name == "XX#1" and backend.imported_ports:
+            ports = tuple(backend.imported_ports[ip])
         jobs.setdefault((ip, ports), (name, ip, ports))
     workers = min(len(jobs), getattr(args, "jobs", 1))
     stage(
@@ -863,6 +871,14 @@ def main():
                 help="Allow disconnects and possible direct traffic between tests",
             )
     args = p.parse_args()
+    if provision.SETUP.is_file():
+        if args.cmd == "test":
+            args.udp = True
+            args.saved = True
+        if args.cmd in ("swiss", "control"):
+            p.error(
+                "Swiss controls use the legacy profile. Use Find servers in standalone mode."
+            )
     if args.cmd == "login":
         os.execlp("protonvpn", "protonvpn", "signin", args.username)
     print(style("VPNRank", "35"), " · ", args.cmd.upper())

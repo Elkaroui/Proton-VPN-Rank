@@ -14,7 +14,7 @@ def catalog(backend, countries=None, outside=False):
     # Prefer the lowest-load alias for each active physical address.
     targets = {}
     for name, server in sorted(
-        backend.servers.items(), key=lambda item: item[1]["Load"]
+        backend.servers.items(), key=lambda item: item[1]["Load"] or 0
     ):
         country = server["ExitCountry"]
         if countries and country not in countries:
@@ -65,8 +65,22 @@ def show(backend, countries=None, outside=False):
     print("Compare with ./vpn speed ID ID --switch or ./vpn speed --all --switch")
 
 
-def plan(targets, fresh=False, full=False, remaining=False):
+def plan(targets, fresh=False, full=False, remaining=False, imported_ports=None):
     rows = history()
+    if imported_ports:
+        cutoff = 0 if remaining else time.time() - 3600
+        checked = {
+            (ip, port)
+            for _, _, ip, port, passed, missed in rows
+            if max(passed, missed) > cutoff
+        }
+        jobs = []
+        for ip, name in targets.items():
+            ports = tuple(imported_ports[ip])
+            if not fresh and any((ip, port) in checked for port in ports):
+                continue
+            jobs.append((name, ip, ports))
+        return jobs
     good = {
         ip
         for _, _, ip, port, passed, missed in rows
@@ -92,7 +106,7 @@ def scan(backend, args, stage):
     targets = catalog(backend, args.country, args.outside)
     if not targets:
         raise RuntimeError("No eligible addresses for these countries.")
-    jobs = plan(targets, args.fresh, args.full, args.remaining)
+    jobs = plan(targets, args.fresh, args.full, args.remaining, backend.imported_ports)
     stage(
         "CATALOG",
         f"{len(targets)} distinct addresses  ·  {len(jobs)} to check  ·  {len(targets) - len(jobs)} skipped",
@@ -123,7 +137,7 @@ def scan(backend, args, stage):
                         f"{i}/{len(jobs)}   ID {number}   {name}   {ip}:{port}   login {elapsed:.1f}s",
                         "32",
                     )
-                elif len(ports) == 1:
+                elif len(ports) == 1 or backend.imported_ports:
                     records.log_login(name, ip, ports[0], False)
                 if os.getenv("VPNRANK_DESKTOP") or i % 10 == 0 or i == len(jobs):
                     stage(

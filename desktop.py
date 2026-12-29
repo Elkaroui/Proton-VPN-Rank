@@ -18,13 +18,15 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 import activity
 import discovery
 import export_dialog
 import monitor
+import provision
 import records
+import setup_dialog
 import ui_options
 from desktop_views import (
     Mini,
@@ -48,15 +50,13 @@ ROOT = Path(__file__).resolve().parent
 STATE = records.STATE
 SETTINGS = STATE / "preferences.json"
 FAVORITES = STATE / "favorites.json"
-CACHE = Path.home() / ".cache/Proton/VPN/serverlist.json"
+CACHE = provision.PROTON_CACHE
 TEMPLATE = "ch-uk-02.protonvpn.udp"
 
 
 def load_servers():
-    if not CACHE.is_file():
-        raise RuntimeError(
-            "Sign in to Proton VPN to load the server list, then click Refresh."
-        )
+    if not provision.SETUP.is_file() and not CACHE.is_file():
+        raise provision.SetupRequired("OpenVPN setup required.")
     backend = UDP(TEMPLATE, CACHE)
     ids = {key: num for num, key, _ in discovery.available(backend)}
     checked = {
@@ -113,7 +113,11 @@ def active():
             name = line.rsplit(":", 1)[0].replace(r"\:", ":")
             if name.startswith("VPNRank-"):
                 return name[8:].rsplit("-", 1)[0], uid
-            return ("CH-UK#2", uid) if name == TEMPLATE else (name, None)
+            return (
+                ("CH-UK#2", uid)
+                if name == TEMPLATE and not provision.SETUP.is_file()
+                else (name, None)
+            )
     return "", None
 
 
@@ -137,6 +141,10 @@ class Panel:
         self.cancelled = False
         self.loading = self.refresh_again = self.polling = False
         self.closed = False
+        self.needs_setup = False
+        self.offered_setup = False
+        self.updating_catalog = False
+        self.wizard = None
         window.connect("destroy", self.destroyed)
         self.events = deque(maxlen=600)
         self.row_cache = {}
@@ -155,7 +163,7 @@ class Panel:
         add(top, logo(31))
         add(top, label("VPNRank", "brand"), True)
         self.refresh = add(
-            top, icon_button("view-refresh-symbolic", "Refresh", self.reload)
+            top, icon_button("view-refresh-symbolic", "Refresh", self.refresh_catalog)
         )
         self.settings = add(
             top,
@@ -457,6 +465,52 @@ class Panel:
         if self.tray:
             self.tray.update(self.location.get_text())
 
+    def setup(self):
+        if self.proc or self.updating_catalog or self.wizard:
+            return
+        self.offered_setup = True
+        self.wizard = setup_dialog.Wizard(self.active_window())
+        try:
+            data = self.wizard.run()
+        finally:
+            self.wizard = None
+        if data and not self.closed:
+            self.needs_setup = False
+            self.scanbutton.set_label("＋  Find servers")
+            self.status.set_text(
+                "OpenVPN setup saved. Click Find servers to check your login."
+            )
+            self.reload()
+
+    def refresh_catalog(self):
+        if not provision.SETUP.is_file():
+            self.reload()
+            return
+        if self.updating_catalog or self.proc:
+            return
+        self.updating_catalog = True
+        self.busy()
+        self.status.set_text("Refreshing server list…")
+
+        def worker():
+            try:
+                data = provision.refresh()
+                message = (
+                    f"{data['Source']}   ·   {len(data['LogicalServers'])} entries"
+                )
+            except (OSError, RuntimeError, KeyError, ValueError) as exc:
+                message = f"{exc} Keeping the saved list."
+            GLib.idle_add(self.refreshed, message)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def refreshed(self, message):
+        self.updating_catalog = False
+        if not self.closed:
+            self.status.set_text(message)
+            self.reload()
+            self.busy()
+
     def reload(self):
         if self.loading:
             self.refresh_again = True
@@ -481,7 +535,7 @@ class Panel:
             sqlite3.Error,
             dbus.DBusException,
         ) as exc:
-            GLib.idle_add(self.loaded, [], 0, str(exc))
+            GLib.idle_add(self.loaded, [], 0, exc)
         else:
             GLib.idle_add(self.loaded, rows, pending, None)
 
@@ -489,12 +543,23 @@ class Panel:
         self.loading = False
         if self.closed:
             return
-        self.refresh.set_sensitive(True)
+        self.refresh.set_sensitive(not self.proc and not self.updating_catalog)
         if self.refresh_again:
             self.refresh_again = False
             self.reload()
+        self.needs_setup = isinstance(error, provision.SetupRequired)
+        self.scanbutton.set_label(
+            "Set up VPNRank" if self.needs_setup else "＋  Find servers"
+        )
+        if self.needs_setup:
+            self.status.set_text(
+                "Set up OpenVPN to find servers. No connection required."
+            )
+            if not self.offered_setup:
+                self.setup()
+            return
         if error:
-            self.record(activity.Event("warning", "Refresh", error))
+            self.record(activity.Event("warning", "Refresh", str(error)))
             self.status.set_text(f"Cannot load results. {error}")
             return
         self.rows = rows
@@ -643,6 +708,9 @@ class Panel:
 
     def busy(self):
         running = self.proc is not None
+        self.refresh.set_sensitive(
+            not running and not self.loading and not self.updating_catalog
+        )
         self.disconnect_button.set_sensitive(bool(self.uuid) and not running)
         self.test.set_sensitive(bool(self.current) and not running)
         self.export_current.set_visible(bool(self.uuid and self.current))
@@ -754,6 +822,9 @@ class Panel:
         )
 
     def preferences(self, settings=False):
+        if self.needs_setup and not settings:
+            self.setup()
+            return
         d = Gtk.Dialog(
             title="Settings" if settings else "Find servers",
             transient_for=self.active_window(),
@@ -774,6 +845,33 @@ class Panel:
             speed = box(True, 12)
             speed.set_border_width(16)
             tabs.append_page(speed, Gtk.Label(label="Speed tests"))
+            connection = box(True, 10)
+            connection.set_border_width(16)
+            tabs.append_page(connection, Gtk.Label(label="Connection"))
+            description = (
+                "Using the original NetworkManager profile and Proton client cache."
+            )
+            if provision.SETUP.is_file():
+                try:
+                    setup = json.loads(provision.SETUP.read_text())
+                    description = f"{setup.get('Template', 'File')} · {setup['Source']} · {'Paid' if setup['MaxTier'] else 'Free'}"
+                except (ValueError, KeyError, OSError):
+                    description = "Saved setup unreadable."
+            if self.needs_setup:
+                description = "OpenVPN setup required."
+            add(connection, Gtk.Label(label=description, wrap=True, xalign=0))
+            add(
+                connection,
+                Gtk.Label(
+                    label="Setup detects compatible Proton libraries or lets you import a UDP profile. Saving replaces VPNRank settings and leaves NetworkManager profiles untouched.",
+                    wrap=True,
+                    xalign=0,
+                ),
+            )
+            configure = add(
+                connection, button("OpenVPN setup", lambda: d.response(101))
+            )
+            configure.set_sensitive(not self.proc and not self.updating_catalog)
             controls = {}
             for key, title in [
                 ("single", "Samples for Connect and Test current VPN"),
@@ -829,6 +927,9 @@ class Panel:
         listing.add(choices)
         names = ui_options.country_names()
         codes = {s["ExitCountry"] for s in self.catalog()}
+        imported = codes == {"XX"}
+        if imported:
+            names["XX"] = "Imported profile"
         checks = {}
 
         def update(*_):
@@ -877,14 +978,23 @@ class Panel:
         full.set_active(self.prefs["full"])
 
         def adjust(*_):
-            full.set_sensitive(mode.get_active() != 1)
+            full.set_sensitive(mode.get_active() != 1 and not imported)
             if not full.get_sensitive():
                 full.set_active(False)
 
+        if imported:
+            full.set_label("Use the UDP ports from the imported profile")
+            outside.set_sensitive(False)
+            outside.set_active(False)
         mode.connect("changed", adjust)
         adjust()
         d.show_all()
-        if d.run() == Gtk.ResponseType.OK:
+        response = d.run()
+        if response == 101:
+            d.destroy()
+            self.setup()
+            return
+        if response == Gtk.ResponseType.OK:
             prefs = {
                 **self.prefs,
                 "mode": mode.get_active(),
@@ -957,6 +1067,11 @@ class Panel:
             pixels_above_lines=6,
             pixels_below_lines=6,
         )
+        # Keep proportional timestamps and event labels in aligned columns.
+        tabs = Pango.TabArray.new(2, True)
+        tabs.set_tab(0, Pango.TabAlign.LEFT, 80)
+        tabs.set_tab(1, Pango.TabAlign.LEFT, 180)
+        self.log.set_tabs(tabs)
         scroll.add(self.log)
         self.log_position = scroll.get_vadjustment()
         self.log_position.connect("changed", self.scroll_log)
@@ -1022,10 +1137,8 @@ class Panel:
         buf = self.log.get_buffer()
         if not self.visible_events:
             buf.set_text("")
-        buf.insert_with_tags_by_name(buf.get_end_iter(), stamp + "   ", "time")
-        buf.insert_with_tags_by_name(
-            buf.get_end_iter(), f"{event.title:<11}  ", event.kind
-        )
+        buf.insert_with_tags_by_name(buf.get_end_iter(), stamp + "\t", "time")
+        buf.insert_with_tags_by_name(buf.get_end_iter(), event.title + "\t", event.kind)
         buf.insert(buf.get_end_iter(), event.message + "\n")
         self.visible_events += 1
 
@@ -1211,6 +1324,9 @@ class Panel:
             self.window.destroy()
 
     def closing(self, *_):
+        if self.wizard and self.wizard.running:
+            self.wizard.dialog.present()
+            return True
         if self.proc:
             if not self.window.get_visible():
                 self.show_dashboard()
