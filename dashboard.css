@@ -1,29 +1,58 @@
-window, .shell, .shell viewport, .shell list { background:#10151e; color:#ecf2fc; }
-.shell {font-family: "Inter", "Noto Sans", sans-serif; font-size:14px;}
-.shell label {color:#dfe8f5;}
-.shell .brand { font-size:23px; font-weight:800; letter-spacing:-0.7px; }
-.shell .muted, .shell .small {color:#a0afc5; font-size:12px;}
-.shell .caption {color:#98aac2; font-size:11px; font-weight:700; letter-spacing:1.2px;}
-.shell .metric {font-size:21px; font-weight:700;}
-.shell .green {color:#61e3c1;}
-.shell .card {background:#1a2331; border:1px solid #2a3749; border-radius:14px; padding:16px 20px;}
-.shell .primarycard {background:#153035; border-color:#245352;}
-.shell button,.shell entry,.shell combobox button {background:#202c3e; color:#ecf2fc; border:1px solid #334158; box-shadow:none; text-shadow:none; border-radius:8px; padding:7px 12px; min-height:19px;}
-.shell button:hover {background:#304056;}
-.shell button:disabled, .shell checkbutton:disabled {opacity:0.45;}
-.shell button.accent {background:#60e0bf; border-color:#60e0bf;}
-.shell button.accent label {color:#102726; font-weight:700;}
-.shell button.accent:hover {background:#8decd1;}
-.shell button.danger label {color:#ffa2a6;}
-.shell row {padding:9px 10px; border-bottom:1px solid #232d3b;}
-.shell row:hover {background:#192335;}
-.shell .head {background:#192331; padding:9px 10px 9px 16px; border-radius:8px 8px 0 0;}
-.shell button.star {background:none; border:none; padding:2px; font-size:19px;}
-.shell button.star label {color:#f3c973;}
-.shell button.connect {padding:4px 8px; background:#183639; border-color:#275051;}
-.shell button.connect label {color:#7ce5cb; font-weight:600;}
-.shell .city {font-size:14px; font-weight:700;}
-.shell .footer {padding:10px 14px; background:#192331; border-radius:10px;}
-.shell textview text {background:#0c1017; color:#cddaf0; font-family:monospace; font-size:12px;}
-.shell progressbar trough {background:#28364b; border:none; min-height:5px;}
-.shell progressbar progress {background:#60e0bf; min-height:5px; border:none;}
+window, .shell, .shell viewport, .shell list {background:#121415; color:#f3f4ef;}
+.shell {font-family:"Inter","Noto Sans",sans-serif; font-size:14px;}
+.shell label {color:#f1f2eb;}
+.shell .brand {font-size:21px; font-weight:800; letter-spacing:-0.7px;}
+.shell .muted, .shell .small {color:#a4aaa6; font-size:12px;}
+.shell .caption {color:#b5bab3; font-size:11px; font-weight:600; letter-spacing:0.8px;}
+.shell .metric {font-size:22px; font-weight:700; letter-spacing:-0.5px;}
+.shell .location {font-size:25px; font-weight:700; letter-spacing:-0.7px;}
+.shell .green {color:#7be5ae;}
+.shell .partial {color:#ffb585;}
+.shell .hero {background-image:linear-gradient(110deg,#242922,#1b1e1d); border:1px solid #394035; border-radius:14px; padding:16px 20px;}
+.shell button,.shell entry,.shell combobox button {background:#1b1e1f; color:#eef0ed; border:1px solid #373c3b; box-shadow:none; text-shadow:none; border-radius:9px; padding:7px 12px; min-height:19px;}
+.shell button:hover,.shell button.icon:hover {background:#292f2d;}
+.shell button:disabled,.shell checkbutton:disabled {opacity:0.48;}
+.shell button:focus,.shell entry:focus {border-color:#89945c;}
+.shell button.accent {background:#c8da79; border-color:#c8da79;}
+.shell button.accent label {color:#192010; font-weight:700;}
+.shell button.accent:hover {background:#d7e994;}
+.shell button.danger, .shell button.danger label {color:#ffac9e;}
+.shell button.icon {background:transparent; border-color:transparent; padding:6px; min-width:19px;}
+.shell .hero button {background:transparent; border-color:#424841;}
+.shell .hero button:hover {background:#303632;}
+.shell .hero button {min-height:20px;}
+.shell row {padding:9px 8px; border-bottom:1px solid #282b2b;}
+.shell row:hover {background:#1b1f20;}
+.shell .head {padding:4px 14px 8px; border-bottom:1px solid #343936;}
+.shell .flag {font-family:"Noto Color Emoji","Twemoji",sans-serif; font-size:21px;}
+.shell button.star {background:transparent; border:none; padding:0; font-size:20px;}
+.shell button.star label {color:#919993;}
+.shell button.star:hover label, .shell button.starred label, .shell button.mini-fav:checked label {color:#cfdf79;}
+.shell button.connect {padding:5px; background:transparent;}
+.shell button.connect:hover {background:#272c27; border-color:#9eab6a;}
+.shell .city {font-size:14px; font-weight:600;}
+.shell .footer {padding:5px 0 0; border-top:1px solid #292d2b;}
+.shell progressbar trough {background:#30352f; border:none; min-height:5px;}
+.shell progressbar progress {background:#c5d778; min-height:5px; border:none;}
+.shell progressbar.speed trough {min-width:74px; min-height:3px;}
+.shell progressbar.speed progress {min-height:3px;}
+.shell .tabs {border-bottom:1px solid #353938;}
+.shell button.tab {padding:7px 3px 11px; background:transparent; border:none; border-bottom:2px solid transparent; border-radius:0;}
+.shell button.tab label {color:#a4aaa6; font-weight:600;}
+.shell button.tab.selected {border-color:#c8da79;}
+.shell button.tab.selected label, .shell button.tab:hover label {color:#f6f8ef;}
+.shell row.active-row {background:#1b211e;}
+.shell row.active-row button:disabled {opacity:1; border-color:transparent;}
+.shell row.active-row button.connect label {color:#78e1ad;}
+.shell .logbox {background:#181b1c; border:1px solid #303634; border-radius:10px; padding:3px;}
+.shell .logbox textview, .shell .logbox textview text {background:#181b1c; color:#d5ded9; font-family:"JetBrains Mono","DejaVu Sans Mono",monospace; font-size:13px;}
+.shell .logbox textview text selection {background:#335776; color:white;}
+.shell.mini .brand {font-size:18px;}
+.shell.mini .hero {padding:12px;}
+.shell.mini .location {font-size:20px;}
+.shell.mini button {padding:5px 8px;}
+.shell.mini button.icon {padding:4px; min-width:22px;}
+.shell.mini button.star {padding:0;}
+.shell.mini row {padding:7px 3px;}
+.shell.mini .city {font-size:13px;}
+.shell.mini button.mini-fav {font-size:17px;}

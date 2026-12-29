@@ -9,3 +9,8 @@ Terminal=false
 Categories=Network;
 Keywords=Proton;VPN;Speed;Servers;
 StartupNotify=true
+Actions=Mini;
+
+[Desktop Action Mini]
+Name=Mini mode
+Exec=vpnrank --mini
