@@ -26,7 +26,7 @@ chmod +x "$app/usr/bin/vpnrank"
 install -m644 local.vpnrank.Desktop.desktop vpnrank.svg "$app/"
 rsvg-convert -w 256 -h 256 vpnrank.svg -o "$app/vpnrank.png"
 ln -s vpnrank.png "$app/.DirIcon"
-install -m644 activity.py desktop.py desktop_views.py discovery.py export_dialog.py history.py mobile_profile.py monitor.py preflight.py provision.py records.py setup_dialog.py udp.py ui_options.py dashboard.css vpnrank.svg LICENSE "$lib/"
+install -m644 package.blood updates.py update_ui.py activity.py desktop.py desktop_views.py discovery.py export_dialog.py history.py mobile_profile.py monitor.py preflight.py provision.py records.py setup_dialog.py udp.py ui_options.py dashboard.css vpnrank.svg LICENSE "$lib/"
 install -m755 rank vpn "$lib/"
 out=VPNRank-x86_64.AppImage
 ARCH=x86_64 "$tool" --appimage-extract-and-run --runtime-file "$runtime" -n "$app" "$work/$out"

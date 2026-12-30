@@ -8,6 +8,7 @@ DEFAULTS = {
     "mode": 0,
     "workers": 3,
     "full": False,
+    "daily_updates": False,
     "outside": False,
     "countries": [],
     "samples": 2,
@@ -31,7 +32,7 @@ def read_settings(path):
     ]:
         if type(raw.get(k)) is int and lo <= raw[k] <= hi:
             prefs[k] = raw[k]
-    for k in ("full", "outside"):
+    for k in ("full", "outside", "daily_updates"):
         if isinstance(raw.get(k), bool):
             prefs[k] = raw[k]
     if isinstance(raw.get("countries"), list):
@@ -76,8 +77,15 @@ def eta(done, total, seconds):
 
 
 def auth_hint(line):
-    if "Run interactively from a terminal" in line or "No password entered" in line:
-        return "Unlock your keyring and check the saved OpenVPN password in the original NetworkManager profile."
+    if any(
+        msg in line
+        for msg in (
+            "Run interactively from a terminal",
+            "No password entered",
+            "Unlock your desktop keyring",
+        )
+    ):
+        return "Unlock your desktop keyring, then open Settings → Connection → Check saved login."
     if "AUTH_FAILED" not in line:
         return ""
     for reason, tip in [
@@ -91,7 +99,7 @@ def auth_hint(line):
         ),
         (
             "credentials rejected",
-            "Check your OpenVPN username and password in the original NetworkManager profile.",
+            "Check the login source in Settings → Connection. Verify your Proton OpenVPN username and password there or in NetworkManager.",
         ),
         (
             "account unavailable",

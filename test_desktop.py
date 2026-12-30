@@ -41,7 +41,7 @@ class DashboardTests(unittest.TestCase):
             SETTINGS=root / "settings",
             FAVORITES=root / "favorites",
             load_servers=lambda: rows,
-            active=lambda: ("", None),
+            active=lambda: ("", None, None),
         )
         overrides.start()
         self.addCleanup(overrides.stop)
@@ -63,6 +63,58 @@ class DashboardTests(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail("Dashboard did not settle")
+
+    def test_update_check_opt_in_and_cooldown(self):
+        p = self.panel
+        controller = p.updates
+        with patch("updates.latest", return_value=Mock(number="80.1.0")) as lookup:
+            controller.maybe_check()
+            lookup.assert_not_called()
+            p.prefs["daily_updates"] = True
+            p.proc = Mock()
+            controller.maybe_check()
+            lookup.assert_not_called()
+            p.proc = None
+            controller.maybe_check()
+            self.wait(lambda: controller.job is None)
+            self.assertTrue(controller.badge.get_visible())
+            controller.maybe_check()
+            lookup.assert_called_once()
+            self.assertTrue(controller.cache.is_file())
+
+    def test_updates_need_confirmation_and_idle_vpn(self):
+        p = self.panel
+        controller = p.updates
+        controller.target = Mock(path=Path("/tmp/fixture.AppImage"))
+        controller.latest = "80.1.0"
+        tabs = ui.Gtk.Notebook()
+        self.addCleanup(tabs.destroy)
+        controller.add_tab(tabs)
+        tabs.show_all()
+        self.assertTrue(controller.install.get_visible())
+        p.proc = Mock()
+        p.busy()
+        self.assertFalse(controller.install.get_sensitive())
+        controller.start(install=True)
+        controller.target.install.assert_not_called()
+        p.proc = None
+        p.busy()
+        with patch.object(ui.Gtk, "MessageDialog") as prompt:
+            prompt.return_value.run.return_value = ui.Gtk.ResponseType.CANCEL
+            controller.install.clicked()
+            controller.target.install.assert_not_called()
+            prompt.return_value.run.return_value = ui.Gtk.ResponseType.OK
+            controller.install.clicked()
+            self.assertTrue(p.closing())
+            with patch.object(ui.subprocess, "Popen") as run:
+                p.launch(["scan"])
+                run.assert_not_called()
+            self.wait(lambda: controller.job is None)
+            controller.target.install.assert_called_once_with("80.1.0")
+            self.assertIn("reopen", controller.status.get_text())
+            self.assertFalse(controller.install.get_visible())
+        tabs.destroy()
+        self.assertIsNone(controller.page)
 
     def test_selection_and_cache(self):
         p = self.panel
@@ -177,6 +229,75 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse(m.disconnect.get_sensitive())
         p.proc = None
 
+    def test_large_comparison_keeps_full_selection_in_scrollable_list(self):
+        p = self.panel
+        p.selected = set(range(1, 251))
+        p.rows = [{"id": i, "name": f"US-IL#{i}"} for i in range(250, 0, -1)]
+        p.prefs["samples"] = 2
+        p.personal_uuid = "home"
+        p.current = "Home VPN (2)"
+        parent = ui.Gtk.Window()
+        self.addCleanup(parent.destroy)
+
+        def inspect(dialog):
+            self.assertIn("250", dialog.props.text)
+            self.assertIn("1,000 MB", dialog.props.secondary_text)
+            self.assertIn("Home VPN (2)", dialog.props.secondary_text)
+            self.assertNotIn("US-IL#", dialog.props.secondary_text)
+            review = next(
+                child
+                for child in dialog.get_message_area().get_children()
+                if isinstance(child, ui.Gtk.Expander)
+            )
+            self.assertFalse(review.get_expanded())
+            scroll = review.get_child()
+            self.assertIsInstance(scroll, ui.Gtk.ScrolledWindow)
+            self.assertFalse(scroll.get_propagate_natural_height())
+            buf = scroll.get_child().get_buffer()
+            self.assertEqual(
+                buf.get_text(*buf.get_bounds(), False).splitlines(),
+                [f"US-IL#{i}" for i in range(1, 251)],
+            )
+            return ui.Gtk.ResponseType.OK
+
+        with (
+            patch.object(p, "active_window", return_value=parent),
+            patch.object(ui.Gtk.MessageDialog, "run", inspect),
+            patch.object(p, "launch") as launch,
+        ):
+            p.batch()
+        args = launch.call_args.args[0]
+        self.assertEqual(
+            args[1 : args.index("--switch")], list(map(str, sorted(p.selected)))
+        )
+        self.assertEqual(args[-2:], ["--switch-from", "home"])
+
+    def test_personal_vpn_consent(self):
+        p = self.panel
+        p.connection_changed("Home VPN (2)", None, "Monitor off", False, "home")
+        self.assertFalse(p.disconnect_button.get_sensitive())
+        self.assertFalse(p.export_current.get_visible())
+        p.selected = {1}
+        with (
+            patch.object(ui.Gtk, "MessageDialog") as dialog,
+            patch.object(p, "launch") as launch,
+        ):
+            prompt = dialog.return_value
+            prompt.run.return_value = ui.Gtk.ResponseType.CANCEL
+            p.batch()
+            launch.assert_not_called()
+            message = prompt.format_secondary_text.call_args.args[0]
+            self.assertIn("Home VPN (2)", message)
+            self.assertIn("reconnect", message)
+            self.assertNotIn("stays connected", message)
+            prompt.run.return_value = ui.Gtk.ResponseType.OK
+            p.batch()
+            args = launch.call_args.args[0]
+            self.assertEqual(args[0], "speed")
+            self.assertEqual(args[-2:], ["--switch-from", "home"])
+            p.test_current()
+            self.assertNotIn("--switch-from", launch.call_args.args[0])
+
     def test_current_speed_is_bound_to_profile(self):
         p = self.panel
         p.connection_changed("Example", "uid1", "Monitor off", False)
@@ -201,6 +322,110 @@ class DashboardTests(unittest.TestCase):
         with patch.object(p, "show_dashboard") as restore:
             p.tray_changed(False)
             restore.assert_called_once()
+
+    def test_connection_shows_keyring_state_without_revealing_login(self):
+        import json
+
+        path = ui.STATE / "setup.json"
+        path.write_text(
+            json.dumps({"Source": "Proton cache", "Profile": "id", "MaxTier": 2})
+        )
+        backend = Mock(standalone=True)
+        backend.saved_password.return_value = "dummy-keyring-password"
+        with (
+            patch.object(ui.provision, "SETUP", path),
+            patch.object(ui.provision, "keyring") as keyring,
+        ):
+            for state, expected in [
+                ("locked", "locked"),
+                ("missing", "missing"),
+                ("saved", "Login saved"),
+            ]:
+                keyring.return_value = state
+                page = ui.box(True)
+                self.addCleanup(page.destroy)
+                ui.setup_dialog.connection_settings(
+                    page, Mock(), False, lambda: backend
+                )
+                status = page.get_children()[1]
+                self.wait(
+                    lambda expected=expected, status=status: (
+                        expected in status.get_text()
+                    )
+                )
+                keyring.assert_called_with("id", "status")
+                backend.saved_password.assert_not_called()
+            check = next(
+                w
+                for w in page.get_children()
+                if isinstance(w, ui.Gtk.Button) and w.get_label() == "Check saved login"
+            )
+            check.clicked()
+            self.wait(lambda: "available" in status.get_text())
+            self.assertNotIn("dummy-keyring-password", status.get_text())
+            backend.saved_password.assert_called_once()
+
+    def test_networkmanager_login_is_separate_from_vpnrank_setup(self):
+        backend = Mock(standalone=False)
+        backend.saved_password.return_value = None
+        page = ui.box(True)
+        self.addCleanup(page.destroy)
+        with patch.object(ui.provision, "SETUP", ui.STATE / "missing.json"):
+            configure = ui.setup_dialog.connection_settings(
+                page, Mock(), False, lambda: backend
+            )
+            status = page.get_children()[1]
+            self.assertIn("NetworkManager", status.get_text())
+            self.assertIn("separate", configure.get_label())
+            backend.saved_password.assert_not_called()
+            check = next(
+                w
+                for w in page.get_children()
+                if isinstance(w, ui.Gtk.Button) and w.get_label() == "Check saved login"
+            )
+            check.clicked()
+            self.wait(lambda: "unavailable" in status.get_text())
+
+    def test_reopen_setup_hides_entries_and_keeps_login(self):
+        parent = ui.Gtk.Window()
+        self.addCleanup(parent.destroy)
+        with (
+            patch.object(ui.provision, "SETUP", ui.STATE / "setup.json"),
+            patch.object(
+                ui.provision, "keyring", return_value=("dummy-user", "dummy-password")
+            ) as keyring,
+            patch.object(ui.provision, "detect_profile", return_value=None),
+        ):
+            info = ui.provision.install(
+                ("ca", "key", {"8.8.8.8": [80]}),
+                "dummy-user",
+                "dummy-password",
+                2,
+                False,
+            )
+            keyring.reset_mock()
+            wizard = ui.setup_dialog.Wizard(parent, configured=True)
+            self.addCleanup(wizard.dialog.destroy)
+            self.assertEqual(wizard.pages.get_visible_child_name(), "login")
+            self.assertFalse(wizard.password.get_parent().get_visible())
+            self.assertFalse(wizard.password.get_text())
+            self.assertFalse(wizard.user.get_text())
+            self.assertEqual(wizard.plan.get_active_id(), "paid")
+            self.assertFalse(wizard.online.get_active())
+            wizard.change.set_active(True)
+            self.assertTrue(wizard.user.get_parent().get_visible())
+            wizard.password.set_text("typed")
+            wizard.change.set_active(False)
+            self.assertFalse(wizard.password.get_text())
+            keyring.assert_not_called()
+            wizard.plan.set_active_id("free")
+            wizard.advance()
+            self.wait(lambda: not wizard.running)
+            self.assertEqual(wizard.data["MaxTier"], 0)
+            keyring.assert_any_call(info["Profile"], "read")
+            keyring.assert_any_call(
+                wizard.data["Profile"], "store", ("dummy-user", "dummy-password")
+            )
 
     def test_setup_skips_file_only_when_detected(self):
         parent = ui.Gtk.Window()

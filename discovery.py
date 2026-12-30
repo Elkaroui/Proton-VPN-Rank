@@ -7,7 +7,7 @@ from contextlib import closing
 
 import records
 from preflight import LoginRejected, completed_logins, uplink
-from udp import password_prompt
+from udp import login_password
 
 
 def catalog(backend, countries=None, outside=False):
@@ -114,10 +114,11 @@ def scan(backend, args, stage):
     if args.dry_run:
         return
     if not jobs:
+        stage("PROFILE", "Showing saved results. No new OpenVPN login needed.")
         show(backend, args.country, args.outside)
         return
     dev = uplink()
-    secret = backend.saved_password() or password_prompt()
+    secret = login_password(backend, stage)
     stage(
         "DIRECT",
         f"{dev}  ·  {min(args.jobs, len(jobs))} parallel  ·  Ctrl+C keeps results",

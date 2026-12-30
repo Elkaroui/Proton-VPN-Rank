@@ -45,6 +45,7 @@ from desktop_views import (
     tray_for,
 )
 from udp import UDP
+from update_ui import UpdateController
 
 ROOT = Path(__file__).resolve().parent
 STATE = records.STATE
@@ -107,18 +108,22 @@ def active():
         text=True,
         timeout=4,
     )
+    external_tunnel = ""
     for raw in names.splitlines():
         line, uid = raw.rsplit(":", 1)
-        if line.endswith((":vpn", ":wireguard")):
-            name = line.rsplit(":", 1)[0].replace(r"\:", ":")
+        name, kind = line.rsplit(":", 1)
+        name = name.replace(r"\:", ":")
+        if kind == "tun":
+            external_tunnel = name
+        if kind == "vpn":
             if name.startswith("VPNRank-"):
-                return name[8:].rsplit("-", 1)[0], uid
-            return (
-                ("CH-UK#2", uid)
-                if name == TEMPLATE and not provision.SETUP.is_file()
-                else (name, None)
-            )
-    return "", None
+                return name[8:].rsplit("-", 1)[0], uid, None
+            if name == TEMPLATE and not provision.SETUP.is_file():
+                return "CH-UK#2", uid, None
+        if kind in ("vpn", "wireguard"):
+            # Keep personal profiles out of Disconnect and Export.
+            return name, None, uid
+    return external_tunnel, None, None
 
 
 class Panel:
@@ -131,6 +136,7 @@ class Panel:
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.prefs = ui_options.read_settings(SETTINGS)
         self.uuid = None
+        self.personal_uuid = None
         self.favs = (
             set(json.loads(FAVORITES.read_text())) if FAVORITES.exists() else set()
         )
@@ -162,6 +168,7 @@ class Panel:
         top = add(main, box(False, 8))
         add(top, logo(31))
         add(top, label("VPNRank", "brand"), True)
+        self.updates = UpdateController(self, top, STATE / "update-check.json")
         self.refresh = add(
             top, icon_button("view-refresh-symbolic", "Refresh", self.refresh_catalog)
         )
@@ -387,6 +394,7 @@ class Panel:
         GLib.source_remove(self.timer)
 
     def poll(self):
+        self.updates.maybe_check()
         if not self.polling:
             self.polling = True
             threading.Thread(target=self.read_connection, daemon=True).start()
@@ -394,20 +402,27 @@ class Panel:
 
     def read_connection(self):
         try:
-            current, uid = active()
+            current, uid, personal = active()
             detail = monitor.summary()
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
             GLib.idle_add(self.connection_changed, "", None, str(exc), True)
         else:
-            GLib.idle_add(self.connection_changed, current, uid, detail, False)
+            GLib.idle_add(
+                self.connection_changed, current, uid, detail, False, personal
+            )
 
-    def connection_changed(self, current, uid, detail, failed):
+    def connection_changed(self, current, uid, detail, failed, personal=None):
         self.polling = False
         if self.closed:
             return
-        if uid != self.uuid or current != self.current:
+        if (
+            uid != self.uuid
+            or personal != self.personal_uuid
+            or current != self.current
+        ):
             self.latest_test = None
         self.uuid = uid
+        self.personal_uuid = personal
         self.failure = failed
         self.detail = detail
         if current != self.current:
@@ -420,7 +435,7 @@ class Panel:
         current = self.current
         row = next((r for r in self.rows if r["key"] == current), None)
         city = row["city"] if row else current.split("@")[0]
-        if current == "CH-UK#2":
+        if self.uuid and current == "CH-UK#2":
             city = "London via Switzerland"
         self.state_label.set_text(
             "●  CONNECTED"
@@ -439,7 +454,9 @@ class Panel:
             (
                 current.split("@")[0] + "   ·   OpenVPN UDP"
                 if self.uuid
-                else "NetworkManager"
+                else "Personal VPN · NetworkManager"
+                if self.personal_uuid
+                else "External tunnel"
             )
             if current
             else self.detail
@@ -469,7 +486,9 @@ class Panel:
         if self.proc or self.updating_catalog or self.wizard:
             return
         self.offered_setup = True
-        self.wizard = setup_dialog.Wizard(self.active_window())
+        self.wizard = setup_dialog.Wizard(
+            self.active_window(), configured=not self.needs_setup
+        )
         try:
             data = self.wizard.run()
         finally:
@@ -483,10 +502,17 @@ class Panel:
             self.reload()
 
     def refresh_catalog(self):
+        if self.updating_catalog or self.proc:
+            return
+        self.record(
+            activity.Event(
+                "info",
+                "Catalog",
+                "Refreshing the server list. No OpenVPN login needed.",
+            )
+        )
         if not provision.SETUP.is_file():
             self.reload()
-            return
-        if self.updating_catalog or self.proc:
             return
         self.updating_catalog = True
         self.busy()
@@ -498,15 +524,18 @@ class Panel:
                 message = (
                     f"{data['Source']}   ·   {len(data['LogicalServers'])} entries"
                 )
+                kind = "info"
             except (OSError, RuntimeError, KeyError, ValueError) as exc:
                 message = f"{exc} Keeping the saved list."
-            GLib.idle_add(self.refreshed, message)
+                kind = "warning"
+            GLib.idle_add(self.refreshed, message, kind)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def refreshed(self, message):
+    def refreshed(self, message, kind):
         self.updating_catalog = False
         if not self.closed:
+            self.record(activity.Event(kind, "Catalog", message))
             self.status.set_text(message)
             self.reload()
             self.busy()
@@ -707,6 +736,7 @@ class Panel:
         self.busy()
 
     def busy(self):
+        self.updates.render()
         running = self.proc is not None
         self.refresh.set_sensitive(
             not running and not self.loading and not self.updating_catalog
@@ -771,7 +801,20 @@ class Panel:
             self.mini.render()
         self.render()
 
-    def confirm(self, title, detail, args):
+    def confirm(self, title, detail, args, *, servers=None):
+        action = "Continue"
+        if self.personal_uuid:
+            args = [*args, "--switch-from", self.personal_uuid]
+            if args[0] == "speed":
+                action = "Switch and test"
+                plan = "NetworkManager will try to reconnect it after testing or cancellation."
+            else:
+                action = "Switch VPN"
+                plan = "If the new connection fails, VPNRank will try to reconnect your personal VPN."
+            detail += (
+                f"\n\nThis will disconnect {self.current} after the login check. {plan} "
+                "NetworkManager may ask for its password."
+            )
         d = Gtk.MessageDialog(
             transient_for=self.active_window(),
             modal=True,
@@ -783,7 +826,28 @@ class Panel:
             detail
             + "\n\nSwitching can briefly expose traffic outside the VPN. Recovery is best effort."
         )
-        d.add_button("Continue", Gtk.ResponseType.OK)
+        if servers:
+            review = add(
+                d.get_message_area(), Gtk.Expander(label="Review selected servers")
+            )
+            review.set_resize_toplevel(True)
+            scroll = styled(Gtk.ScrolledWindow(), "shell logbox")
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_min_content_height(88)
+            review.add(scroll)
+            listing = Gtk.TextView(
+                editable=False,
+                cursor_visible=False,
+                wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                left_margin=8,
+                right_margin=8,
+                pixels_above_lines=3,
+                pixels_below_lines=3,
+            )
+            listing.get_buffer().set_text("\n".join(servers))
+            scroll.add(listing)
+            review.show_all()
+        d.add_button(action, Gtk.ResponseType.OK)
         answer = d.run()
         d.destroy()
         if answer == Gtk.ResponseType.OK:
@@ -801,27 +865,33 @@ class Panel:
 
     def batch(self):
         ids = sorted(self.selected)
-        names = ", ".join(r["name"] for r in self.rows if r["id"] in ids)
-        detail = (
-            "The selected server stays connected on success."
-            if len(ids) == 1
-            else "VPNRank will try to restore your starting VPN afterward."
-        )
+        by_id = {r["id"]: r["name"] for r in self.rows if r["id"] in self.selected}
+        names = [by_id[i] for i in ids]
+        samples = self.prefs["samples"]
+        detail = f"{samples} samples each, up to {2 * samples * len(ids):,} MB total."
+        if len(names) <= 4:
+            detail = ", ".join(names) + "\n\n" + detail
+            names = None
+        if not self.personal_uuid:
+            detail += (
+                " The selected server stays connected on success."
+                if len(ids) == 1
+                else " VPNRank will try to restore your starting VPN afterward."
+            )
         self.confirm(
             f"Compare {len(ids)} servers?" if len(ids) > 1 else "Test this server?",
-            names
-            + f"\n\n{self.prefs['samples']} samples each, up to {2 * self.prefs['samples'] * len(ids)} MB. "
-            + detail,
+            detail,
             [
                 "speed",
                 *map(str, ids),
                 "--switch",
                 "--samples",
-                str(self.prefs["samples"]),
+                str(samples),
             ],
+            servers=names,
         )
 
-    def preferences(self, settings=False):
+    def preferences(self, settings=False, *, show_updates=False):
         if self.needs_setup and not settings:
             self.setup()
             return
@@ -848,30 +918,11 @@ class Panel:
             connection = box(True, 10)
             connection.set_border_width(16)
             tabs.append_page(connection, Gtk.Label(label="Connection"))
-            description = (
-                "Using the original NetworkManager profile and Proton client cache."
-            )
-            if provision.SETUP.is_file():
-                try:
-                    setup = json.loads(provision.SETUP.read_text())
-                    description = f"{setup.get('Template', 'File')} · {setup['Source']} · {'Paid' if setup['MaxTier'] else 'Free'}"
-                except (ValueError, KeyError, OSError):
-                    description = "Saved setup unreadable."
-            if self.needs_setup:
-                description = "OpenVPN setup required."
-            add(connection, Gtk.Label(label=description, wrap=True, xalign=0))
-            add(
-                connection,
-                Gtk.Label(
-                    label="Setup detects compatible Proton libraries or lets you import a UDP profile. Saving replaces VPNRank settings and leaves NetworkManager profiles untouched.",
-                    wrap=True,
-                    xalign=0,
-                ),
-            )
-            configure = add(
-                connection, button("OpenVPN setup", lambda: d.response(101))
+            configure = setup_dialog.connection_settings(
+                connection, d, self.needs_setup, lambda: UDP(TEMPLATE, CACHE)
             )
             configure.set_sensitive(not self.proc and not self.updating_catalog)
+            daily = self.updates.add_tab(tabs)
             controls = {}
             for key, title in [
                 ("single", "Samples for Connect and Test current VPN"),
@@ -893,7 +944,7 @@ class Panel:
             add(
                 col,
                 Gtk.Label(
-                    label="Checks use the regular network while your VPN stays connected. Completed results are saved automatically.",
+                    label="New checks use your saved Proton OpenVPN login over the regular network. Your current VPN stays connected. Completed results are saved automatically.",
                     wrap=True,
                     xalign=0,
                 ),
@@ -989,6 +1040,8 @@ class Panel:
         mode.connect("changed", adjust)
         adjust()
         d.show_all()
+        if settings and show_updates:
+            tabs.set_current_page(-1)
         response = d.run()
         if response == 101:
             d.destroy()
@@ -1004,12 +1057,14 @@ class Panel:
                 "countries": [k for k, b in checks.items() if b.get_active()],
             }
             if settings:
+                prefs["daily_updates"] = daily.get_active()
                 prefs.update({k: b.get_value_as_int() for k, b in controls.items()})
                 temp = SETTINGS.with_suffix(".tmp")
                 temp.write_text(json.dumps(prefs))
                 temp.replace(SETTINGS)
                 self.prefs = prefs
                 self.status.set_text("Settings saved")
+                self.updates.maybe_check()
             else:
                 self.launch(ui_options.scan_args(prefs))
         d.destroy()
@@ -1163,9 +1218,16 @@ class Panel:
         self.scroll_log()
 
     def launch(self, args):
+        if self.updates.job == "install":
+            self.status.set_text("Wait for the AppImage update to finish.")
+            return
         if self.proc:
             return
-        self.test_profile = (self.current, self.uuid) if args[0] == "current" else None
+        self.test_profile = (
+            (self.current, self.uuid or self.personal_uuid)
+            if args[0] == "current"
+            else None
+        )
         self.job = activity.TITLES[args[0]]
         self.batch_step = None
         self.log_search.set_text("")
@@ -1248,7 +1310,10 @@ class Panel:
             )
         if line.startswith("PASS") and " ID " in line:
             self.reload()
-        if self.test_profile and self.test_profile == (self.current, self.uuid):
+        if self.test_profile and self.test_profile == (
+            self.current,
+            self.uuid or self.personal_uuid,
+        ):
             result = re.fullmatch(
                 r"current\s+\d+/\d+\s+([\d.]+)\s+(\d+) ms\s+\d+", line
             )
@@ -1261,6 +1326,8 @@ class Panel:
         self.record(event)
         if event.kind == "warning":
             self.job_warning = True
+        if event.title == "Failed":
+            self.result = event.message
         if event.title == "Result" and not self.result:
             self.result = event.message
         if event.title in {"Saved", "Pending"}:
@@ -1324,6 +1391,11 @@ class Panel:
             self.window.destroy()
 
     def closing(self, *_):
+        if self.updates.job == "install":
+            self.status.set_text(
+                "Wait for the AppImage update to finish before closing."
+            )
+            return True
         if self.wizard and self.wizard.running:
             self.wizard.dialog.present()
             return True

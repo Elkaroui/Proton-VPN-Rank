@@ -151,6 +151,14 @@ def keyring(identifier, action, credentials=None):
     )
     attrs = {"profile": identifier}
     try:
+        if action == "status":
+            # Query metadata only. Opening Settings must not unlock or load secrets.
+            items = Secret.password_search_sync(
+                schema, attrs, Secret.SearchFlags.ALL, None
+            )
+            if not items:
+                return "missing"
+            return "locked" if all(item.get_locked() for item in items) else "saved"
         if action == "store":
             if Secret.password_store_sync(
                 schema,

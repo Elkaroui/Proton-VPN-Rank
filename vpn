@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import signal
 import statistics
 import subprocess as sp
 import sys
@@ -162,7 +163,11 @@ def tunnel():
     route = run("ip", "-j", "-4", "route", "get", "1.1.1.1")
     dev = json.loads(route)[0]["dev"]
     if not re.fullmatch(r"tun\d+|proton\d+|wg\d+|pvpn\w*", dev):
-        raise RuntimeError(f"No recognized VPN route ({dev}). Skipping download.")
+        # NetworkManager allows custom WireGuard and TUN interface names.
+        links = json.loads(run("ip", "-j", "-d", "link", "show", "dev", dev))
+        info = links[0].get("linkinfo", {}) if links else {}
+        if info.get("info_kind") not in ("tun", "wireguard"):
+            raise RuntimeError(f"No recognized VPN route ({dev}). Skipping download.")
     return dev
 
 
@@ -265,13 +270,18 @@ def status():
 
 
 def active_vpns():
+    rows = run(
+        "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"
+    ).splitlines()
+    # NetworkManager also lists the tun device belonging to an OpenVPN profile.
+    # A standalone tun device may belong to a different app. Leave it alone.
+    profiles = [line for line in rows if line.endswith(":vpn")]
+    devices = [line for line in rows if re.fullmatch(r"tun[0-9]+:tun", line)]
     return [
         line
-        for line in run(
-            "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"
-        ).splitlines()
+        for line in rows
         if line.endswith((":vpn", ":wireguard", ":tun"))
-        and not re.fullmatch(r"tun[0-9]+:tun", line)
+        and not (profiles and len(devices) == 1 and line in devices)
     ]
 
 
@@ -446,30 +456,91 @@ def acquire(lock, timeout=12):
             time.sleep(0.2)
 
 
-def starting_connection():
+def starting_connection(switch_from=None):
     active = active_vpns()
-    if active and (
-        len(active) != 1
-        or not (
-            (not provision.SETUP.is_file() and active[0] == FALLBACK + ":vpn")
-            or active[0].startswith("VPNRank-")
-            and active[0].endswith(":vpn")
+    if len(active) > 1:
+        raise RuntimeError(
+            "Multiple VPNs are active. Leave only one connected and retry."
         )
-    ):
-        raise RuntimeError("Unrelated VPN active. Leaving it alone.")
-    connection = None
-    if active:
-        # Use the active UUID, since nmcli escapes colons in displayed names.
+    if not active:
+        if switch_from:
+            raise RuntimeError("Starting VPN changed. Switch cancelled.")
+        return None
+    profile = active[0]
+    if profile.endswith(":tun"):
+        raise RuntimeError(
+            "External tunnel active. Pause it in its own app before testing servers."
+        )
+    managed = (not provision.SETUP.is_file() and profile == FALLBACK + ":vpn") or (
+        profile.startswith("VPNRank-") and profile.endswith(":vpn")
+    )
+    if not managed and not switch_from:
+        raise RuntimeError(
+            "Personal VPN active. Confirm the switch in VPNRank or disconnect it before testing servers."
+        )
+    rows = run(
+        "nmcli", "-t", "-f", "NAME,TYPE,UUID", "connection", "show", "--active"
+    ).splitlines()
+    matches = [r.rsplit(":", 1)[1] for r in rows if r.rsplit(":", 1)[0] == profile]
+    if len(matches) != 1:
+        raise RuntimeError("Active VPN changed. Switch cancelled.")
+    uid = matches[0]
+    if switch_from:
+        if uid != switch_from or managed:
+            raise RuntimeError("Starting VPN changed. Switch cancelled.")
+        # Only switch away from a persistent profile that NM can bring back.
         rows = run(
-            "nmcli", "-t", "-f", "NAME,TYPE,UUID", "connection", "show", "--active"
+            "nmcli",
+            "-t",
+            "-f",
+            "UUID,TYPE,STATE,FILENAME",
+            "connection",
+            "show",
+            "--active",
         ).splitlines()
-        matches = [
-            r.rsplit(":", 1)[1] for r in rows if r.rsplit(":", 1)[0] == active[0]
-        ]
-        if len(matches) != 1:
-            raise RuntimeError("Active VPN changed. Switch cancelled.")
-        connection = matches[0]
-    return connection
+        prefix = f"{uid}:{profile.rsplit(':', 1)[1]}:activated:"
+        if not any(
+            row.startswith(prefix + "/") and not row.startswith(prefix + "/run/")
+            for row in rows
+        ):
+            raise RuntimeError(
+                "VPN is not a saved system profile. Pause it in its own app before testing servers."
+            )
+    return uid
+
+
+def remaining_tunnels():
+    # OpenVPN teardown can briefly leave a tun device after its profile disappears.
+    active = active_vpns()
+    for _ in range(10):
+        if len(active) != 1 or not active[0].endswith(":tun"):
+            break
+        time.sleep(0.2)
+        active = active_vpns()
+    return active
+
+
+def restore_personal(uid):
+    # Only NetworkManager may supply this profile's own credentials.
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        stage("RESTORE", "Reconnecting your personal VPN through NetworkManager")
+        if not remaining_tunnels():
+            run("nmcli", "--wait", "60", "connection", "up", "uuid", uid, timeout=65)
+        if starting_connection(uid) != uid:
+            raise RuntimeError("Profile changed")
+    except (OSError, RuntimeError, sp.SubprocessError) as exc:
+        stage(
+            "FAILED",
+            "Personal VPN reconnect unconfirmed. Check the Linux network menu now.",
+            "31",
+        )
+        raise RuntimeError(
+            "Could not confirm your personal VPN was restored. Check NetworkManager and reconnect manually."
+        ) from exc
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    stage("ONLINE", "Personal VPN reconnected")
 
 
 def disconnect_profile(uid):
@@ -488,8 +559,8 @@ def disconnect_profile(uid):
     stage("OFFLINE", "VPN disconnected")
 
 
-def checked_switch(backend, secret, pinned, samples):
-    connection = starting_connection()
+def checked_switch(backend, secret, pinned, samples, switch_from=None):
+    connection = starting_connection(switch_from)
     online = False
     try:
         if connection:
@@ -497,6 +568,8 @@ def checked_switch(backend, secret, pinned, samples):
                 "SWITCH", "Regular traffic may be exposed during the transition.", "33"
             )
             run("nmcli", "connection", "down", "uuid", connection)
+        if switch_from and remaining_tunnels():
+            raise RuntimeError("Another tunnel is active. Switch cancelled.")
         with backend.trial(pinned, secret, keep=True):
             values = measure(samples)
             if not any(v for v, t in values):
@@ -506,7 +579,9 @@ def checked_switch(backend, secret, pinned, samples):
         stage("ONLINE", pinned, "32")
         report({pinned: values}, True)
     finally:
-        if connection and not online and not active_vpns():
+        if switch_from and not online:
+            restore_personal(switch_from)
+        elif connection and not online and not active_vpns():
             recover(backend, secret)
 
 
@@ -545,13 +620,13 @@ def resume_plan(saved, available):
     return [(i, name) for i, name in pairs if name not in rows], samples, rows
 
 
-def batch_speed(backend, selected, samples, previous=None):
+def batch_speed(backend, selected, samples, previous=None, switch_from=None):
     from preflight import login, uplink
-    from udp import password_prompt
+    from udp import login_password
 
-    original = starting_connection()
+    original = starting_connection(switch_from)
     dev = uplink()
-    secret = backend.saved_password() or password_prompt()
+    secret = login_password(backend, stage)
     rows = dict(previous or {})
     batch = {"targets": selected, "samples": samples}
     ready = []
@@ -564,12 +639,17 @@ def batch_speed(backend, selected, samples, previous=None):
             ready.append((number, pinned))
         else:
             rows[pinned] = "Precheck failed"
-            stage("SKIP", pinned, "33")
+            stage("SKIP", f"{pinned}  ·  Login recheck failed. No speed test.", "33")
             save(rows, True, batch)
     if not ready:
+        stage(
+            "STOP",
+            "No server passed the login recheck. Your connection is unchanged. Try Find servers again.",
+            "33",
+        )
         report(rows, True)
         return
-    if starting_connection() != original:
+    if starting_connection(switch_from) != original:
         raise RuntimeError("Active VPN changed during prechecks. Switch cancelled.")
     failures = 0
     try:
@@ -577,7 +657,7 @@ def batch_speed(backend, selected, samples, previous=None):
             stage("SWITCH", "Regular traffic may be exposed between tests.", "33")
             run("nmcli", "connection", "down", "uuid", original)
         for index, (number, pinned) in enumerate(ready, 1):
-            if active_vpns():
+            if remaining_tunnels():
                 stage("STOP", "Another VPN is active. Leaving it alone.", "33")
                 break
             stage("MEASURE", f"{index}/{len(ready)}  ID {number}  {pinned}")
@@ -598,7 +678,9 @@ def batch_speed(backend, selected, samples, previous=None):
                 stage("STOP", "Two consecutive failures. Ending batch.", "33")
                 break
     finally:
-        if original and not active_vpns():
+        if switch_from:
+            restore_personal(switch_from)
+        elif original and not active_vpns():
             stage("RESTORE", "Reconnecting the starting profile")
             try:
                 backend.activate(original, secret)
@@ -619,7 +701,7 @@ def precheck(args):
     from contextlib import closing
 
     from preflight import completed_logins, uplink
-    from udp import UDP, password_prompt
+    from udp import UDP, login_password
 
     backend = UDP(FALLBACK, CACHE)
     dev = uplink()
@@ -635,7 +717,7 @@ def precheck(args):
         if name == "CH-UK#2":
             raise RuntimeError("Use ./vpn swiss for the Swiss control.")
         backend.endpoint(name)
-    secret = backend.saved_password() or password_prompt()
+    secret = login_password(backend, stage)
     stage(
         "DIRECT",
         f"OpenVPN logins via {dev}  ·  no tunnel or route changes during checks",
@@ -673,7 +755,13 @@ def precheck(args):
             records.log_login(name.split("@")[0], ip, port, True)
             stage("PASS", f"{progress}  {pinned}  ·  login {elapsed:.1f}s", "32")
             if args.cmd == "use":
-                checked_switch(backend, secret, pinned, args.samples)
+                checked_switch(
+                    backend,
+                    secret,
+                    pinned,
+                    args.samples,
+                    getattr(args, "switch_from", None),
+                )
                 return
             hits.append(pinned)
             print(f"    ./vpn use --switch '{pinned}'", flush=True)
@@ -682,7 +770,7 @@ def precheck(args):
         f"{len(hits)}/{len(jobs)} successful logins in {time.monotonic() - started:.1f}s. Connection unchanged.",
     )
     if args.cmd == "use":
-        raise RuntimeError("Precheck failed. No switch.")
+        raise RuntimeError("Login recheck failed. No switch. Try Find servers again.")
 
 
 def country_codes(text):
@@ -825,6 +913,12 @@ def main():
     use.add_argument(
         "--samples", type=int, default=3, choices=range(2, 21), metavar="2..20"
     )
+    for command in (speed, use):
+        command.add_argument(
+            "--switch-from",
+            metavar="UUID",
+            help="Allow switching from this saved personal VPN. Speed tests attempt to reconnect it.",
+        )
     sub.add_parser("results", help="Last saved trial")
     for cmd, helptext in [
         ("list", "Suggest servers from local catalog"),
@@ -955,7 +1049,12 @@ def main():
                 for number, name in selected:
                     print(f"{number:5}  {name}")
                 return
-            if len(selected) == 1 and not args.all and not args.resume:
+            if (
+                len(selected) == 1
+                and not args.all
+                and not args.resume
+                and not args.switch_from
+            ):
                 args.server = selected[0][1]
                 args.cmd = "use"
     lock_name = "check.lock" if args.cmd in ("check", "scan") else "lock"
@@ -970,7 +1069,7 @@ def main():
                     raise RuntimeError(
                         "Saved batch changed. Check ./vpn results and retry."
                     )
-                batch_speed(backend, selected, args.samples, previous)
+                batch_speed(backend, selected, args.samples, previous, args.switch_from)
         elif args.cmd == "scan":
             if args.remaining and args.full:
                 p.error("--remaining applies only to UDP 51820 checks")

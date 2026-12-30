@@ -29,6 +29,14 @@ sudo pacman -S --needed python python-gobject dbus-python gtk3 networkmanager ne
 sudo apt install python3 python3-gi python3-dbus gir1.2-gtk-3.0 network-manager network-manager-openvpn-gnome openvpn iproute2 curl gir1.2-secret-1 gnome-keyring
 ```
 
+## Update VPNRank
+
+In version 0.3.1 and later, open **Settings → Updates → Check for updates**. You can enable **Check GitHub daily while VPNRank is open** and click **Save settings**. Background checks are off by default. Checks use the current internet connection to contact GitHub, without sending VPN credentials. An **Update available** button appears on the dashboard when a newer stable release is found.
+
+Choose **Install version** and confirm the file path. VPNRank downloads the Linux x86-64 AppImage, verifies its size and SHA-256 digest against GitHub release metadata and replaces the current file. Quit VPNRank completely and reopen it to start the new version. The updater leaves saved settings, credentials, results and the active VPN alone. Wait for speed tests and other VPN operations to finish before installing.
+
+For versions before 0.3.1, source builds or read-only installations, download the AppImage from [GitHub releases](https://github.com/Elkaroui/Proton-VPN-Rank/releases/latest). Run the installation command above again if you use the applications menu.
+
 ## First setup on each computer
 
 **You can start disconnected.** VPNRank 0.3 needs no active VPN, Proton CLI sign-in, Swiss server or preconfigured NetworkManager profile.
@@ -42,12 +50,26 @@ Automatic setup prefers the local Proton server list. If that list is unavailabl
 
 If neither source is reachable, import a UDP file and uncheck the download option. VPNRank can then check just the addresses and ports in that file. File import with downloads enabled tries Gluetun first and falls back to the file.
 
-Existing installations can keep using the original NetworkManager profile and Proton cache. **Settings → Connection → OpenVPN setup** switches to standalone mode or changes the profile, plan and credentials. The CLI shares the desktop configuration. The legacy Swiss control commands and official-client commands still require their original setup.
+### Where is my OpenVPN login?
+
+Open **Settings → Connection** to see whether VPNRank uses your desktop keyring or the original NetworkManager profile. **Check saved login** checks local access without contacting Proton or displaying either field. If your login is stored in the keyring, choose **Change OpenVPN setup → Replace saved login** to update it. You can also change the plan or profile without retyping your login.
+
+**Refresh** reads server addresses without an OpenVPN login. **Find servers** uses your saved Proton OpenVPN credentials for each new login check. A successful check means the server accepted the login at that time. Cached results require no new login. **Connect** and **Test selected** use the same login. **Test speed** on an already connected VPN measures that tunnel without opening a Proton session.
+
+The CLI shares the desktop configuration. Existing installations can keep the original NetworkManager profile and Proton cache or choose **Set up a separate VPNRank login**. The legacy Swiss control commands and official-client commands still require their original setup.
 
 ## Compare servers
 
+You can start from a saved personal VPN in the Linux network menu. No Swiss connection is required.
+
+- **Test speed** in the connection card measures the current tunnel without switching.
+- **Compare servers → Test selected** asks before disconnecting your personal VPN. VPNRank rechecks the selected servers first. If any pass, it switches, measures them and asks NetworkManager to reconnect your original profile, even for one selection or after **Stop**. NetworkManager uses that profile’s own credentials and may prompt for them.
+- **Connect** leaves the new Proton server connected on success. If the switch fails, VPNRank tries to return to the starting personal VPN.
+
+Switching can expose regular network traffic. Check the Linux network menu after testing. If reconnection fails, reconnect manually. VPNRank leaves multiple VPNs, temporary external profiles and standalone tunnels alone. You can pause those in their own apps before starting a comparison.
+
 - **Find servers** checks real OpenVPN logins via your physical network interface. The checks leave the active tunnel in place. The VPN endpoints see your direct connection. Start with a small country selection and low parallelism. If authentication fails, the scan stops and keeps completed results.
-- Choose **Compare servers**, select working servers and click **Test selected**. Speed tests switch VPNs one at a time and download 2 MB per sample from Cloudflare. Other applications may use your regular connection between trials. Verify the active VPN afterward as restoration can fail.
+- Speed tests switch servers one at a time and download 2 MB per sample from Cloudflare. Without a personal VPN, testing one selected server leaves it connected on success.
 - Compare the successful sample count, median download rate and worst TCP connection time. The score penalizes slow samples, failed transfers and high latency. A successful login alone says little about speed.
 - Use **Stop** and wait for cleanup before closing. Preferences, favorites and measurements stay in ~/.local/state/vpnrank. Clearing the selection keeps measurements.
 

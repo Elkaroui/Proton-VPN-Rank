@@ -1,7 +1,9 @@
-"""First-run OpenVPN setup for the desktop application."""
+"""OpenVPN login status and setup for the desktop application."""
 
+import json
 import threading
 
+import dbus
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -17,12 +19,129 @@ def note(text):
     return widget
 
 
+def connection_settings(page, dialog, needs_setup, backend_factory):
+    """Display the login source separately from the server catalog."""
+    styled(page, "shell")
+    setup = None
+    if provision.SETUP.is_file() and not needs_setup:
+        try:
+            setup = json.loads(provision.SETUP.read_text())
+            source = f"{setup['Source']} · {'Paid' if setup['MaxTier'] else 'Free'}"
+            identifier = setup["Profile"]
+        except (ValueError, KeyError, TypeError, OSError):
+            needs_setup = True
+    if needs_setup:
+        add(page, note("OpenVPN setup required."))
+        return add(page, button("Set up OpenVPN", lambda: dialog.response(101)))
+
+    add(page, label("Proton OpenVPN login", "city"))
+    status = add(
+        page,
+        note(
+            "Checking desktop keyring…"
+            if setup
+            else "Managed by NetworkManager · ch-uk-02.protonvpn.udp"
+        ),
+    )
+    add(
+        page,
+        note(
+            "Find servers, Test selected and Connect use this login. Refresh only reads the server list."
+        ),
+    )
+    check = add(page, button("Check saved login", lambda: check_login(False)))
+    add(
+        page,
+        note(
+            "This checks local access only. Use Find servers to see which servers accept the login."
+        ),
+    )
+    add(page, Gtk.Separator())
+    add(page, note("Server list · " + (source if setup else "Proton cache")))
+    configure = add(
+        page,
+        button(
+            "Change OpenVPN setup" if setup else "Set up a separate VPNRank login",
+            lambda: dialog.response(101),
+        ),
+    )
+    if not setup:
+        add(
+            page,
+            note(
+                "You can keep using NetworkManager. Separate setup leaves the original profile untouched."
+            ),
+        )
+
+    def finish(message):
+        if status.get_parent() is not None:
+            status.set_text(message)
+            if message.startswith("✓"):
+                styled(status, "green")
+            check.set_sensitive(True)
+
+    def worker(metadata):
+        try:
+            if metadata:
+                state = provision.keyring(identifier, "status")
+                message = {
+                    "saved": "✓  Login saved in your desktop keyring",
+                    "locked": "Login saved · Desktop keyring locked",
+                    "missing": "Login missing from keyring. Change OpenVPN setup to save it again.",
+                }[state]
+            else:
+                backend = backend_factory()
+                source_name = (
+                    "desktop keyring" if backend.standalone else "NetworkManager"
+                )
+                if not backend.saved_password():
+                    raise RuntimeError("Login unavailable")
+                message = f"✓  Saved login available from {source_name}"
+        except (RuntimeError, OSError, ValueError, KeyError, dbus.DBusException):
+            message = (
+                "Could not check the keyring. Try Check saved login."
+                if metadata
+                else "Login unavailable. Unlock your keyring or check your OpenVPN setup."
+            )
+        GLib.idle_add(finish, message)
+
+    def check_login(metadata):
+        check.set_sensitive(False)
+        status.get_style_context().remove_class("green")
+        status.set_text("Checking saved login…")
+        threading.Thread(target=worker, args=(metadata,), daemon=True).start()
+
+    if setup:
+        check_login(True)
+    return configure
+
+
 class Wizard:
-    def __init__(self, parent):
+    def __init__(self, parent, configured=False):
         self.detected = provision.detect_profile()
-        self.profile = self.detected
+        self.saved = None
+        self.saved_tier = None
+        self.original = self.detected
+        legacy = configured and not provision.SETUP.is_file()
+        if configured and not legacy:
+            try:
+                previous = json.loads(provision.SETUP.read_text())
+                location = provision.folder(previous)
+                self.saved_tier = (
+                    None if previous.get("AutoPlan") else previous["MaxTier"]
+                )
+                self.original = (
+                    (location / "ca.crt").read_text().strip(),
+                    (location / "tls.key").read_text().strip(),
+                    previous["Remotes"],
+                )
+                self.saved = previous
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        self.profile = self.original
+        title = "OpenVPN settings" if self.saved else "Set up VPNRank"
         self.dialog = Gtk.Dialog(
-            title="Set up VPNRank",
+            title=title,
             transient_for=parent,
             modal=True,
             destroy_with_parent=True,
@@ -36,7 +155,7 @@ class Wizard:
         content.set_border_width(22)
         top = add(content, box())
         add(top, logo(32))
-        add(top, label("Set up VPNRank", "brand"), True)
+        add(top, label(title, "brand"), True)
         self.step = add(top, label("1 / 2", "caption"))
         self.pages = add(content, Gtk.Stack(), True)
         self.pages.set_homogeneous(False)
@@ -73,37 +192,76 @@ class Wizard:
                 "VPNRank copies the CA certificate, TLS key and server addresses. It ignores scripts and never runs the imported file."
             ),
         )
+        if self.saved and self.detected:
+            add(
+                first,
+                button(
+                    "Use detected Proton settings",
+                    lambda: self.show_login(self.detected),
+                ),
+            )
         second = box(True, 9)
         self.pages.add_named(second, "login")
         self.source = add(second, label("", "city green"))
 
+        if self.saved:
+            add(
+                second,
+                note(
+                    "Keep your keyring login or replace it below. Saved credentials stay hidden."
+                ),
+            )
+        self.change = Gtk.CheckButton(label="Replace saved login")
+        if self.saved:
+            add(second, self.change)
+        fields = add(second, box(True, 8))
         add(
-            second,
+            fields,
             note(
-                "Enter your separate OpenVPN username and password. VPNRank saves both in your desktop keyring."
+                "Enter a new OpenVPN login. Cancel keeps the existing login."
+                if self.saved
+                else "You currently use NetworkManager. Enter your Proton OpenVPN login only to set up a separate keyring entry."
+                if legacy
+                else "Use your Proton OpenVPN username and password for server checks and connections. VPNRank saves both in your desktop keyring."
             ),
         )
         add(
-            second,
+            fields,
             Gtk.LinkButton.new_with_label(
                 "https://account.protonvpn.com/account", "Open Proton account ↗"
             ),
         )
-        self.user = add(second, Gtk.Entry(placeholder_text="OpenVPN username"))
+        self.user = add(fields, Gtk.Entry(placeholder_text="OpenVPN username"))
         self.password = add(
-            second, Gtk.Entry(placeholder_text="OpenVPN password", visibility=False)
+            fields, Gtk.Entry(placeholder_text="OpenVPN password", visibility=False)
         )
         self.password.set_input_purpose(Gtk.InputPurpose.PASSWORD)
-        reveal = add(second, Gtk.CheckButton(label="Show password"))
+        reveal = add(fields, Gtk.CheckButton(label="Show password"))
         reveal.connect(
             "toggled", lambda check: self.password.set_visibility(check.get_active())
         )
+        if self.saved:
+            fields.show_all()
+            fields.hide()
+            fields.set_no_show_all(True)
+
+            def toggle(check):
+                reveal.set_active(False)
+                fields.set_visible(check.get_active())
+                self.message.set_text("")
+                if check.get_active():
+                    self.user.grab_focus()
+                else:
+                    self.user.set_text("")
+                    self.password.set_text("")
+
+            self.change.connect("toggled", toggle)
         self.plan = add(second, dropdown([]))
         self.online = add(
             second,
             Gtk.CheckButton(label="Download Gluetun’s public server list from GitHub"),
         )
-        self.online.set_active(True)
+        self.online.set_active(self.saved["Online"] if self.saved else True)
         self.catalog_note = add(second, note(""))
         self.message = add(content, note(""))
         buttons = add(content, box())
@@ -121,8 +279,12 @@ class Wizard:
         self.dialog.connect("delete-event", lambda *_: self.running)
         self.dialog.connect("destroy", self.destroyed)
         self.pages.show_all()
-        if self.detected:
-            self.show_login(self.detected)
+        if self.original:
+            self.show_login(self.original)
+            if self.saved:
+                self.plan.set_active_id(
+                    {None: "auto", 0: "free", 2: "paid"}[self.saved_tier]
+                )
         else:
             self.go_back()
 
@@ -131,7 +293,8 @@ class Wizard:
 
     def show_login(self, profile):
         self.profile = profile
-        automatic = profile is self.detected
+        automatic = not profile[2]
+        original = profile is self.original
         selected = self.plan.get_active_id()
         self.plan.remove_all()
         if automatic:
@@ -141,9 +304,11 @@ class Wizard:
         if not selected or not self.plan.set_active_id(selected):
             self.plan.set_active(0)
         self.pages.set_visible_child_name("login")
-        self.step.set_text("" if automatic else "2 / 2")
+        self.step.set_text("" if original else "2 / 2")
         self.source.set_text(
-            "✓  Proton OpenVPN settings detected"
+            "✓  Using saved OpenVPN settings"
+            if self.saved and original
+            else "✓  Proton OpenVPN settings detected"
             if automatic
             else "✓  OpenVPN profile imported"
         )
@@ -157,20 +322,23 @@ class Wizard:
             if automatic
             else "If offline or unchecked, VPNRank uses the addresses in your file. No credentials go to GitHub."
         )
-        self.back.set_label("Import .ovpn instead" if automatic else "Back")
+        self.back.set_label("Import .ovpn instead" if original else "Back")
         self.back.show()
-        self.next.set_label("Finish setup")
+        self.next.set_label("Save changes" if self.saved else "Finish setup")
         self.message.set_text("")
-        self.user.grab_focus()
+        if not self.saved or self.change.get_active():
+            self.user.grab_focus()
 
     def go_back(self):
-        if self.pages.get_visible_child_name() == "file" and self.detected:
-            self.show_login(self.detected)
+        if self.pages.get_visible_child_name() == "file" and self.original:
+            self.show_login(self.original)
             return
         self.pages.set_visible_child_name("file")
         self.step.set_text("1 / 2")
-        self.back.set_visible(bool(self.detected))
-        self.back.set_label("Use detected settings")
+        self.back.set_visible(bool(self.original))
+        self.back.set_label(
+            "Use saved settings" if self.saved else "Use detected settings"
+        )
         self.next.set_label("Continue")
         self.message.set_text("")
 
@@ -185,23 +353,34 @@ class Wizard:
                     raise ValueError("Choose a .ovpn file to continue.")
                 self.show_login(provision.read_profile(path))
                 return
-            user = self.user.get_text().strip()
-            password = self.password.get_text()
-            provision.validate(user, password)
+            user = password = None
+            if not self.saved or self.change.get_active():
+                user = self.user.get_text().strip()
+                password = self.password.get_text()
+                provision.validate(user, password)
             tier = {"auto": None, "free": 0, "paid": 2}[self.plan.get_active_id()]
         except (ValueError, OSError) as exc:
             self.message.set_text(str(exc))
             return
+        online = self.online.get_active()
+        self.login_only = bool(
+            self.saved
+            and self.profile is self.original
+            and tier == self.saved_tier
+            and online == self.saved["Online"]
+        )
+        if self.login_only and user is None:
+            self.dialog.response(Gtk.ResponseType.CANCEL)
+            return
         self.busy(True)
-        self.message.set_text("Preparing the server list and desktop keyring…")
+        self.message.set_text(
+            "Saving OpenVPN login…"
+            if self.login_only
+            else "Preparing the server list and desktop keyring…"
+        )
         threading.Thread(
             target=self.save,
-            args=(
-                user,
-                password,
-                tier,
-                self.online.get_active(),
-            ),
+            args=(user, password, tier, online),
             daemon=True,
         ).start()
 
@@ -210,9 +389,15 @@ class Wizard:
         for w in (self.pages, self.cancel, self.back, self.next):
             w.set_sensitive(not running)
 
-    def save(self, *args):
+    def save(self, user, password, tier, online):
         try:
-            data = provision.install(self.profile, *args)
+            if self.login_only:
+                provision.keyring(self.saved["Profile"], "store", (user, password))
+                data = self.saved
+            else:
+                if self.saved and user is None:
+                    user, password = provision.keyring(self.saved["Profile"], "read")
+                data = provision.install(self.profile, user, password, tier, online)
         except (RuntimeError, OSError, ValueError) as exc:
             GLib.idle_add(self.complete, None, str(exc))
         else:
@@ -236,12 +421,12 @@ class Wizard:
         count = len(data["Remotes"]) if imported else len(data["LogicalServers"])
         detail = (
             "Gluetun was unreachable. Click Refresh later to retry. "
-            if imported and data["Online"]
+            if imported and data["Online"] and not self.login_only
             else ""
         )
         plan = "Paid" if data["MaxTier"] else "Free"
         self.message.set_text(
-            f"{detail}{data['Source']} · {plan} · {count} server entries. Select Find servers to check your login. Your connection is unchanged."
+            f"OpenVPN login saved in the desktop keyring. {detail}{data['Source']} · {plan} · {count} server entries. Select Find servers to check your login. Your connection is unchanged."
         )
         self.next.set_label("Open dashboard")
 

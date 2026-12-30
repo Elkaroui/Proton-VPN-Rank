@@ -29,7 +29,7 @@ class BatchTests(unittest.TestCase):
             patch("records.remember"),
             patch.dict(
                 v,
-                starting_connection=lambda: "original",
+                starting_connection=lambda switch_from=None: "original",
                 active_vpns=list,
                 tunnel=lambda: "tun0",
                 run=self.run,

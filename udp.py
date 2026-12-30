@@ -65,9 +65,7 @@ class UDP:
                     self.cfg = cfg
                     break
             else:
-                raise provision.SetupRequired(
-                    "Open VPNRank and run OpenVPN setup."
-                )
+                raise provision.SetupRequired("Open VPNRank and run OpenVPN setup.")
             vpn = self.cfg["vpn"]
             data = vpn["data"]
             if (
@@ -232,7 +230,13 @@ class UDP:
         finally:
             os.close(fd)
         if proc.returncode:
-            raise RuntimeError(proc.stderr.strip() or "OpenVPN setup failed")
+            detail = proc.stderr.strip()
+            if "secret" in detail.lower() or "password" in detail.lower():
+                raise RuntimeError(
+                    "NetworkManager could not obtain the OpenVPN login. Unlock the desktop keyring and check the saved OpenVPN credentials. "
+                    + detail
+                )
+            raise RuntimeError(detail or "NetworkManager could not start OpenVPN.")
 
     @contextmanager
     def trial(self, name, password, *, keep=False):
@@ -246,6 +250,16 @@ class UDP:
         finally:
             if not (keep and success):
                 profile.Delete()
+
+
+def login_password(backend, stage):
+    """Report where a login came from without logging either field."""
+    password = backend.saved_password()
+    if not password:
+        return password_prompt()
+    source = "the desktop keyring" if backend.standalone else "NetworkManager"
+    stage("PROFILE", f"Using saved Proton OpenVPN login from {source}")
+    return password
 
 
 def password_prompt():

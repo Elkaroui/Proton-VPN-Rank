@@ -104,3 +104,42 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(
             rejection_reason("AUTH_FAILED,Too many connections"), "connection limit"
         )
+
+    def test_login_source_reported_only_when_used(self):
+        from argparse import Namespace
+        from unittest.mock import Mock
+
+        args = Namespace(
+            country=None,
+            outside=False,
+            fresh=False,
+            full=False,
+            remaining=False,
+            dry_run=False,
+            jobs=1,
+        )
+        stage = Mock()
+        with (
+            patch("discovery.uplink", return_value="eth0"),
+            patch.object(
+                self.backend, "saved_password", return_value="dummy-secret"
+            ) as saved,
+            patch("discovery.show"),
+            patch("discovery.plan", return_value=[]) as plan,
+            patch(
+                "discovery.completed_logins", side_effect=lambda *args: (x for x in ())
+            ),
+        ):
+            discovery.scan(self.backend, args, stage)
+            saved.assert_not_called()
+            self.assertIn("No new OpenVPN login", stage.call_args.args[1])
+            plan.return_value = [("JP#1", "8.8.8.8", (51820,))]
+            for standalone, source in [
+                (False, "NetworkManager"),
+                (True, "desktop keyring"),
+            ]:
+                stage.reset_mock()
+                self.backend.standalone = standalone
+                discovery.scan(self.backend, args, stage)
+                self.assertIn(source, str(stage.call_args_list))
+                self.assertNotIn("dummy-secret", str(stage.call_args_list))

@@ -63,7 +63,7 @@ class Tests(unittest.TestCase):
         run = Mock(return_value='[{"dev":"enp4s0"}]')
         with patch.dict(v, run=run), self.assertRaises(RuntimeError):
             v["measure"](3)
-        self.assertEqual(run.call_count, 1)
+        self.assertTrue(all(c.args[0] == "ip" for c in run.call_args_list))
 
     def test_udp_cleanup(self):
         import os
