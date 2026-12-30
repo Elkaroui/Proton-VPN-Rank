@@ -39,7 +39,7 @@ For versions before 0.3.1, source builds or read-only installations, download th
 
 ## First setup on each computer
 
-**You can start disconnected.** VPNRank 0.3 needs no active VPN, Proton CLI sign-in, Swiss server or preconfigured NetworkManager profile.
+**You can start disconnected.** VPNRank needs no active VPN, Proton CLI sign-in, Swiss server or preconfigured NetworkManager profile.
 
 1. Open VPNRank. If you see **Proton OpenVPN settings detected**, skip straight to your credentials. VPNRank found a matching CA certificate and shared TLS key in the installed Proton Linux libraries and verified both fingerprints. It does not export a CLI session or read your Proton account password.
 2. If the libraries are missing or incompatible, choose one trusted [Proton Linux OpenVPN UDP profile](https://protonvpn.com/support/vpn-config-download) or a VPNRank `.ovpn` export from another computer. Click **Continue**. VPNRank checks the root certificate, copies the connection data into private local storage and ignores scripts. You can also choose **Import .ovpn instead** after automatic detection.
@@ -58,6 +58,22 @@ Open **Settings → Connection** to see whether VPNRank uses your desktop keyrin
 
 The CLI shares the desktop configuration. Existing installations can keep the original NetworkManager profile and Proton cache or choose **Set up a separate VPNRank login**. The legacy Swiss control commands and official-client commands still require their original setup.
 
+## Smart scan and Quick compare
+
+1. Open **Find servers** and choose **Smart scan**. Set the number of successful logins to find (default 5, range 1–50), optionally pick countries, then click **Start checks**. The current VPN stays connected. Checks use your regular network and saved OpenVPN login.
+2. Open **Servers** or **Favorites** and click **Quick compare**. It chooses up to five distinct IPs from visible servers with a successful login in the last 24 hours. Use search to narrow the list. If you check boxes in **Compare servers**, only visible checked servers are eligible.
+3. Review the shortlist before switching. VPNRank rechecks logins in parallel, then tests one server at a time with two 2 MB downloads each (up to 20 MB total). Switching can expose traffic outside the VPN. VPNRank tries to restore your starting connection afterward. Check **Activity** for the best server that completed every sample. You can connect to it from the server list.
+
+Smart scan skips addresses checked within the last hour and uses the past week of results from this computer. It tries reliable speed results first, then successful logins without speed results. Login time helps break ties. New addresses are spread across countries, with recent failures tried last. A scan ends when it reaches the goal or runs out of candidates. If Proton rejects authentication, it stops early. Save a default goal in **Settings → Scan defaults**.
+
+Quick compare keeps unfinished manual comparisons available under **Resume tests**. From the command line, preview either plan without a login or switch, or review the most recent quick comparison.
+
+```sh
+./vpn scan --smart 5 --dry-run
+./vpn speed --quick --dry-run
+./vpn results --quick
+```
+
 ## Compare servers
 
 You can start from a saved personal VPN in the Linux network menu. No Swiss connection is required.
@@ -69,9 +85,20 @@ You can start from a saved personal VPN in the Linux network menu. No Swiss conn
 Switching can expose regular network traffic. Check the Linux network menu after testing. If reconnection fails, reconnect manually. VPNRank leaves multiple VPNs, temporary external profiles and standalone tunnels alone. You can pause those in their own apps before starting a comparison.
 
 - **Find servers** checks real OpenVPN logins via your physical network interface. The checks leave the active tunnel in place. The VPN endpoints see your direct connection. Start with a small country selection and low parallelism. If authentication fails, the scan stops and keeps completed results.
-- Speed tests switch servers one at a time and download 2 MB per sample from Cloudflare. Without a personal VPN, testing one selected server leaves it connected on success.
+- Speed tests switch servers one at a time and download 2 MB per sample from Cloudflare. Without a personal VPN, **Test selected** leaves a single selected server connected on success. **Quick compare** always attempts to return to the starting connection.
 - Compare the successful sample count, median download rate and worst TCP connection time. The score penalizes slow samples, failed transfers and high latency. A successful login alone says little about speed.
 - Use **Stop** and wait for cleanup before closing. Preferences, favorites and measurements stay in ~/.local/state/vpnrank. Clearing the selection keeps measurements.
+
+## Personal VPNs
+
+Open **Personal** to see persistent VPN and WireGuard connections saved in NetworkManager. You can close the Proton setup wizard if you only use personal profiles. To add a connection, import a trusted profile in your Linux network settings and click **Reload profiles**. The dashboard shows tunnel traffic counters for the current IPv4 route. **Test speed** measures download speed and TCP connection time.
+
+**Connect** asks before switching. The app checks that the starting profile is unchanged, asks NetworkManager to activate the selected profile, and tests a 2 MB download over the tunnel. On failure or cancellation it tries to restore the previous saved connection. Temporary profiles must be disconnected separately. Switching can expose traffic outside the VPN. Check NetworkManager after a failed switch.
+
+**Device profiles** lists files kept separately in `~/.local/share/vpnrank/profiles/`. Use directory permissions 700 and file permissions 600. Use a unique client profile per device. VPNRank reads WireGuard client `.conf` files and OpenVPN `.ovpn` files with inline client certificates and keys. OpenSSL reads the certificate expiration date. These files are independent of the saved NetworkManager connections and are never included in a build.
+
+- **Save** makes a private copy. Transfer it securely to its assigned device. Import the file in OpenVPN Connect or WireGuard as appropriate.
+- **Show private QR** encodes a WireGuard profile directly on screen using `qrencode`. In the WireGuard phone app, add a tunnel by scanning the code. The QR closes after 60 seconds. It contains the private key. Keep it out of screenshots, chat and screen sharing.
 
 ## Export to a phone
 

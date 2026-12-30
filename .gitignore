@@ -14,6 +14,8 @@ __pycache__/
 .ruff_cache/
 *.AppImage
 *.ovpn
+*.conf
+*.tls
 *.key
 *.pem
 *.crt

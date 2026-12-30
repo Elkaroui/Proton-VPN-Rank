@@ -3,6 +3,7 @@
 import ipaddress
 import os
 import time
+from collections import Counter
 from contextlib import closing
 
 import records
@@ -47,6 +48,8 @@ def available(backend, countries=None, outside=False):
             pinned = f"{targets[ip]}@{ip}:{port}"
         if pinned.split("@")[0] != targets[ip] and (countries or outside):
             pinned = f"{targets[ip]}@{ip}:{port}"
+        if backend.imported_ports and port not in backend.imported_ports.get(ip, []):
+            continue
         yield number, pinned, passed
 
 
@@ -102,16 +105,107 @@ def plan(targets, fresh=False, full=False, remaining=False, imported_ports=None)
     ]
 
 
+QUICK_LIMIT = 5
+UNKNOWN = (2, 0, float("inf"), 0)
+
+
+def priorities(now=None):
+    """Lower sorts first. A login duration is a tie-breaker, never a speed sample."""
+    now = time.time() if now is None else now
+    recent = records.recent_scores(now)
+    ranks = {}
+    for pair, (ok, score) in recent.items():
+        ranks[pair] = (0 if ok and score else 3, -score, float("inf"), 0)
+    with records.database() as db:
+        for ip, port, passed, missed, seconds in db.execute(
+            """SELECT l.ip,l.port,l.passed,l.missed,t.seconds FROM logins l
+               LEFT JOIN login_times t ON l.ip=t.ip AND l.port=t.port AND t.stamp=l.passed
+               WHERE max(l.passed,l.missed) >= ?""",
+            (now - 7 * 86400,),
+        ):
+            pair = f"{ip}:{port}"
+            group, score, _, _ = ranks.get(pair, (1, 0, 0, 0))
+            if missed >= passed:
+                group = 3
+            ranks[pair] = (
+                group,
+                score,
+                seconds if seconds is not None else float("inf"),
+                -passed,
+            )
+    return ranks
+
+
+def shortlist(candidates, ranks):
+    """Return a few distinct addresses, preserving input order for exact ties."""
+    chosen = {}
+
+    def priority(item):
+        return ranks.get(item[1].split("@", 1)[1], UNKNOWN)
+
+    for number, key in sorted(candidates, key=priority):
+        ip = key.split("@", 1)[1].split(":")[0]
+        chosen.setdefault(ip, (number, key))
+        if len(chosen) == QUICK_LIMIT:
+            break
+    return list(chosen.values())
+
+
+def smart_plan(targets, full=False, imported_ports=None):
+    now = time.time()
+    ranks = priorities(now)
+    cached = {
+        (ip, port)
+        for _, _, ip, port, passed, missed in history()
+        if max(passed, missed) > now - 3600
+    }
+    counts = Counter()
+    ordered = []
+    for ip, name in targets.items():
+        ports = (
+            imported_ports[ip]
+            if imported_ports
+            else ((51820, 1194, 80, 4569, 5060) if full else (51820,))
+        )
+        if any((ip, port) in cached for port in ports):
+            continue
+
+        def priority(port, ip=ip):
+            return ranks.get(f"{ip}:{port}", UNKNOWN)
+
+        ports = tuple(sorted(ports, key=priority))
+        rank = priority(ports[0])
+        # Spread otherwise equal new candidates across countries, retaining load order.
+        region = (rank[0], name[:2])
+        ordered.append((rank, counts[region], (name, ip, ports)))
+        counts[region] += 1
+    ordered.sort(key=lambda item: item[:2])
+    return [job for _, _, job in ordered]
+
+
 def scan(backend, args, stage):
     targets = catalog(backend, args.country, args.outside)
     if not targets:
         raise RuntimeError("No eligible addresses for these countries.")
-    jobs = plan(targets, args.fresh, args.full, args.remaining, backend.imported_ports)
+    goal = getattr(args, "smart", None)
+    if goal:
+        jobs = smart_plan(targets, args.full, backend.imported_ports)
+        stage(
+            "PLAN",
+            f"Smart scan  ·  Stop after {goal} successful logins  ·  Skip the last hour",
+        )
+    else:
+        jobs = plan(
+            targets, args.fresh, args.full, args.remaining, backend.imported_ports
+        )
     stage(
         "CATALOG",
         f"{len(targets)} distinct addresses  ·  {len(jobs)} to check  ·  {len(targets) - len(jobs)} skipped",
     )
     if args.dry_run:
+        if goal:
+            for name, ip, ports in jobs[:10]:
+                print(f"  {name}  {ip}  UDP {ports[0]} first")
         return
     if not jobs:
         stage("PROFILE", "Showing saved results. No new OpenVPN login needed.")
@@ -119,32 +213,40 @@ def scan(backend, args, stage):
         return
     dev = uplink()
     secret = login_password(backend, stage)
+    workers = min(args.jobs, len(jobs), goal or len(jobs))
     stage(
         "DIRECT",
-        f"{dev}  ·  {min(args.jobs, len(jobs))} parallel  ·  Ctrl+C keeps results",
+        f"{dev}  ·  {workers} parallel  ·  Ctrl+C keeps results",
     )
     start = time.monotonic()
     hits = 0
     i = 0
     try:
-        with closing(completed_logins(backend, secret, dev, jobs, args.jobs)) as stream:
+        with closing(completed_logins(backend, secret, dev, jobs, workers)) as stream:
             for i, ((name, ip, ports), result) in enumerate(stream, 1):
                 if result:
                     port, elapsed = result
-                    number = records.log_login(name, ip, port, True)
+                    number = records.log_login(name, ip, port, True, elapsed)
                     hits += 1
                     stage(
                         "PASS",
                         f"{i}/{len(jobs)}   ID {number}   {name}   {ip}:{port}   login {elapsed:.1f}s",
                         "32",
                     )
-                elif len(ports) == 1 or backend.imported_ports:
+                elif len(ports) == 1 or backend.imported_ports or goal:
                     records.log_login(name, ip, ports[0], False)
-                if os.getenv("VPNRANK_DESKTOP") or i % 10 == 0 or i == len(jobs):
+                if (
+                    goal
+                    or os.getenv("VPNRANK_DESKTOP")
+                    or i % 10 == 0
+                    or i == len(jobs)
+                ):
                     stage(
                         "PROGRESS",
                         f"{i}/{len(jobs)}   {hits} passed   {time.monotonic() - start:.0f}s",
                     )
+                if goal and hits >= goal:
+                    break
     except LoginRejected as exc:
         # Count only the rejected endpoint. Other in-flight checks were cancelled.
         if exc.ip and exc.name and exc.port:
@@ -156,4 +258,9 @@ def scan(backend, args, stage):
             "33",
         )
         raise
+    if goal:
+        stage(
+            "DONE",
+            f"Smart scan  ·  {hits} passed out of {i} checked  ·  {len(jobs) - i} left for later",
+        )
     show(backend, args.country, args.outside)

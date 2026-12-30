@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 TITLES = {
     "use": "Connect",
+    "personal": "Connect personal VPN",
     "scan": "Find servers",
     "current": "Test current VPN",
     "speed": "Test selected servers",
@@ -58,7 +59,7 @@ def event(line):
         detail = detail.split("Continue with")[0] + "Use Resume tests to continue."
     if stage == "SAVED":
         detail = detail.split("View with")[0].strip()
-    if stage in {"PASS", "ONLINE", "FINISHED", "DONE"}:
+    if stage in {"PASS", "ONLINE", "FINISHED", "DONE", "BEST"}:
         return Event(
             "success",
             {"PASS": "Login", "ONLINE": "Connected"}.get(stage, stage.title()),
@@ -67,6 +68,7 @@ def event(line):
     if stage in {"FAILED", "MISSED", "STOP", "SKIP", "FALLBACK", "PENDING"}:
         return Event("warning", stage.title(), detail)
     if stage in {
+        "CONNECT",
         "SWITCH",
         "RECHECK",
         "MEASURE",

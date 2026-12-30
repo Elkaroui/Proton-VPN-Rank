@@ -258,11 +258,12 @@ def report(rows, udp=False):
 
 
 def save(rows, udp=False, batch=None):
-    tmp = STATE / "last.tmp"
+    name = "quick" if batch and batch.get("quick") else "last"
+    tmp = STATE / f"{name}.tmp"
     tmp.write_text(
         json.dumps({"mode": "udp" if udp else "cli", "rows": rows, "batch": batch})
     )
-    tmp.replace(STATE / "last.json")
+    tmp.replace(STATE / f"{name}.json")
 
 
 def status():
@@ -543,6 +544,78 @@ def restore_personal(uid):
     stage("ONLINE", "Personal VPN reconnected")
 
 
+def connect_saved(target, previous):
+    """Use NetworkManager for both profiles. Require the confirmed starting state."""
+    import personal
+
+    saved = personal.saved()
+    if target not in saved or target == previous:
+        raise RuntimeError("Choose a different saved VPN and refresh Personal.")
+    if previous and previous not in saved:
+        raise RuntimeError("Starting profile is temporary. Disconnect it first.")
+
+    def verify(uid):
+        if not uid:
+            return not active_vpns()
+        name = saved[uid][0]
+        # The original Proton template is treated as managed by starting_connection.
+        managed = name == FALLBACK and not provision.SETUP.is_file()
+        return starting_connection(None if managed else uid) == uid
+
+    if not verify(previous):
+        raise RuntimeError("Active VPN changed. Switch cancelled.")
+    stage("SWITCH", "Regular traffic may be exposed while switching.", "33")
+    activated = False
+    success = False
+    try:
+        if previous:
+            run("nmcli", "connection", "down", "uuid", previous)
+        if remaining_tunnels():
+            raise RuntimeError("Another tunnel is active. Switch cancelled.")
+        stage("CONNECT", saved[target][0])
+        activated = True
+        run("nmcli", "--wait", "50", "connection", "up", "uuid", target, timeout=55)
+        if not verify(target):
+            raise RuntimeError("NetworkManager did not activate the chosen VPN.")
+        # A WireGuard device can be up even when its peer is unreachable.
+        values = measure(1)
+        if not values[0][0] or not verify(target):
+            raise RuntimeError("The test download failed or the connection changed.")
+        success = True
+        stage("ONLINE", saved[target][0])
+        report({"current": values})
+    finally:
+        if not success:
+            old_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            try:
+                if (
+                    activated
+                    and target
+                    in run(
+                        "nmcli", "-g", "UUID", "connection", "show", "--active"
+                    ).splitlines()
+                ):
+                    run("nmcli", "connection", "down", "uuid", target)
+                if previous and not remaining_tunnels():
+                    stage("RESTORE", "Reconnecting the previous VPN")
+                    run(
+                        "nmcli",
+                        "--wait",
+                        "60",
+                        "connection",
+                        "up",
+                        "uuid",
+                        previous,
+                        timeout=65,
+                    )
+                    if not verify(previous):
+                        raise RuntimeError(
+                            "Check your starting connection in NetworkManager."
+                        )
+            finally:
+                signal.signal(signal.SIGINT, old_handler)
+
+
 def disconnect_profile(uid):
     import monitor
 
@@ -620,8 +693,41 @@ def resume_plan(saved, available):
     return [(i, name) for i, name in pairs if name not in rows], samples, rows
 
 
-def batch_speed(backend, selected, samples, previous=None, switch_from=None):
-    from preflight import login, uplink
+def rechecks(backend, secret, dev, selected, workers):
+    from contextlib import closing
+
+    from preflight import completed_logins, login
+
+    jobs = [
+        (name, backend.endpoint(name), (int(name.rsplit(":", 1)[1]),))
+        for _, name in selected
+    ]
+    if workers == 1:
+        for index, ((number, name), (_, ip, ports)) in enumerate(
+            zip(selected, jobs), 1
+        ):
+            stage("RECHECK", f"{index}/{len(selected)}  ID {number}  {name}")
+            yield name, ip, login(backend, secret, dev, ip, ports)
+        return
+    numbers = {name: number for number, name in selected}
+    stage("CHECK", f"Rechecking logins  ·  {workers} parallel  ·  connection unchanged")
+    with closing(completed_logins(backend, secret, dev, jobs, workers)) as stream:
+        for index, ((name, ip, _), result) in enumerate(stream, 1):
+            stage("RECHECK", f"{index}/{len(selected)}  ID {numbers[name]}  {name}")
+            yield name, ip, result
+
+
+def batch_speed(
+    backend,
+    selected,
+    samples,
+    previous=None,
+    switch_from=None,
+    *,
+    quick=False,
+    workers=2,
+):
+    from preflight import uplink
     from udp import login_password
 
     original = starting_connection(switch_from)
@@ -629,18 +735,21 @@ def batch_speed(backend, selected, samples, previous=None, switch_from=None):
     secret = login_password(backend, stage)
     rows = dict(previous or {})
     batch = {"targets": selected, "samples": samples}
-    ready = []
-    # Keep the existing route while verifying saved logins. An explicit rejection stops here.
-    for index, (number, pinned) in enumerate(selected, 1):
-        ip = backend.endpoint(pinned)
-        port = int(pinned.rsplit(":", 1)[1])
-        stage("RECHECK", f"{index}/{len(selected)}  ID {number}  {pinned}")
-        if login(backend, secret, dev, ip, (port,)):
-            ready.append((number, pinned))
+    if quick:
+        batch["quick"] = True
+    # No switching until all login rechecks finish without authentication rejection.
+    passed = set()
+    limit = min(len(selected), workers) if quick else 1
+    for pinned, ip, success in rechecks(backend, secret, dev, selected, limit):
+        if success:
+            passed.add(pinned)
         else:
             rows[pinned] = "Precheck failed"
             stage("SKIP", f"{pinned}  ·  Login recheck failed. No speed test.", "33")
             save(rows, True, batch)
+            if quick:
+                records.remember({pinned: rows[pinned]}, ips={pinned: ip})
+    ready = [(number, name) for number, name in selected if name in passed]
     if not ready:
         stage(
             "STOP",
@@ -688,7 +797,18 @@ def batch_speed(backend, selected, samples, previous=None, switch_from=None):
             except (RuntimeError, sp.TimeoutExpired):
                 stage("FALLBACK", "Restoration failed. Trying ranked recovery.", "33")
                 recover(backend, secret)
-    report(rows, True)
+    winner = report(rows, True)
+    if quick:
+        if winner:
+            rate = statistics.median(v for v, _ in rows[winner]) / 1000
+            stage(
+                "BEST",
+                f"{winner.split('@')[0]}  ·  {rate:.2f} Mbps  ·  Best complete run",
+                "32",
+            )
+        else:
+            stage("STOP", "No server completed every sample.", "33")
+        return
     pending = sum(name not in rows for _, name in selected)
     if pending:
         stage(
@@ -752,7 +872,7 @@ def precheck(args):
             port, elapsed = result
             pinned = name.split("@")[0] + f"@{ip}:{port}"
             backend.endpoint(pinned)
-            records.log_login(name.split("@")[0], ip, port, True)
+            records.log_login(name.split("@")[0], ip, port, True, elapsed)
             stage("PASS", f"{progress}  {pinned}  ·  login {elapsed:.1f}s", "32")
             if args.cmd == "use":
                 checked_switch(
@@ -815,6 +935,10 @@ def main():
         "disconnect", help="Disconnect a specific active VPNRank profile"
     )
     disconnect.add_argument("--uuid", required=True)
+    personal = sub.add_parser("personal", help="Connect a saved NetworkManager VPN")
+    personal.add_argument("--uuid", required=True)
+    personal.add_argument("--switch", action="store_true", required=True)
+    personal.add_argument("--previous", help="Expected starting saved VPN UUID")
     sub.add_parser("history", help="Persistent UDP rankings")
     sub.add_parser("dashboard", help="Live terminal dashboard")
     auto = sub.add_parser(
@@ -846,6 +970,15 @@ def main():
         "-j", "--jobs", type=int, default=5, choices=range(1, 11), metavar="1..10"
     )
     mode = scan.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--smart",
+        type=int,
+        nargs="?",
+        const=5,
+        choices=range(1, 51),
+        metavar="GOAL",
+        help="Prioritize past successes and stop after GOAL new successful logins (default 5)",
+    )
     mode.add_argument("--fresh", action="store_true", help="Ignore one-hour cache")
     mode.add_argument(
         "--remaining",
@@ -882,7 +1015,18 @@ def main():
         "--dry-run", action="store_true", help="Show selected IDs without connecting"
     )
     speed.add_argument(
-        "--samples", type=int, default=3, choices=range(2, 21), metavar="2..20"
+        "--quick",
+        action="store_true",
+        help="Compare up to five promising distinct addresses from recent logins or the supplied IDs",
+    )
+    speed.add_argument("--samples", type=int, choices=range(2, 21), metavar="2..20")
+    speed.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        choices=range(1, 6),
+        metavar="1..5",
+        help="Parallel login rechecks for --quick (default 2)",
     )
     verify = sub.add_parser(
         "check", help="Direct OpenVPN login tests without switching"
@@ -919,7 +1063,9 @@ def main():
             metavar="UUID",
             help="Allow switching from this saved personal VPN. Speed tests attempt to reconnect it.",
         )
-    sub.add_parser("results", help="Last saved trial")
+    sub.add_parser("results", help="Last saved trial").add_argument(
+        "--quick", action="store_true", help="Show the last quick comparison"
+    )
     for cmd, helptext in [
         ("list", "Suggest servers from local catalog"),
         ("current", "Test current VPN without switching"),
@@ -987,10 +1133,11 @@ def main():
     if not os.access(ROOT / "rank", os.X_OK):
         raise RuntimeError("Run blood build -o rank in the project first.")
     if args.cmd == "results":
-        if not (STATE / "last.json").exists():
+        result_path = STATE / ("quick.json" if args.quick else "last.json")
+        if not result_path.exists():
             stage("EMPTY", "No speed tests yet. Run a test from the dashboard.")
             return
-        saved = json.loads((STATE / "last.json").read_text())
+        saved = json.loads(result_path.read_text())
         report(saved.get("rows", saved), saved.get("mode") == "udp")
         return
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1022,6 +1169,11 @@ def main():
             return
         if args.cmd == "speed":
             previous = None
+            args.samples = args.samples or (2 if args.quick else 3)
+            if args.jobs and not args.quick:
+                p.error("Parallel rechecks require --quick")
+            if args.quick and (args.resume or args.all):
+                p.error("Use --quick with optional IDs, without --resume or --all.")
             if args.resume:
                 if args.ids or args.all:
                     p.error("Use --resume alone without IDs or --all")
@@ -1039,8 +1191,12 @@ def main():
                     backend.endpoint(name)
             else:
                 selected = select_results(
-                    discovery.available(backend), args.ids, args.all
+                    discovery.available(backend),
+                    args.ids,
+                    args.all or (args.quick and not args.ids),
                 )
+                if args.quick:
+                    selected = discovery.shortlist(selected, discovery.priorities())
             stage(
                 "PLAN",
                 f"{len(selected)} servers  ·  {args.samples} samples each  ·  up to {2 * args.samples * len(selected)} MB of test downloads",
@@ -1051,6 +1207,7 @@ def main():
                 return
             if (
                 len(selected) == 1
+                and not args.quick
                 and not args.all
                 and not args.resume
                 and not args.switch_from
@@ -1060,7 +1217,11 @@ def main():
     lock_name = "check.lock" if args.cmd in ("check", "scan") else "lock"
     with (STATE / lock_name).open("w") as lock:
         acquire(lock)
-        if args.cmd == "disconnect":
+        if args.cmd == "personal":
+            with (STATE / "check.lock").open("w") as check_lock:
+                acquire(check_lock)
+                connect_saved(args.uuid, args.previous)
+        elif args.cmd == "disconnect":
             disconnect_profile(args.uuid)
         elif args.cmd == "speed":
             with (STATE / "check.lock").open("w") as check_lock:
@@ -1069,7 +1230,15 @@ def main():
                     raise RuntimeError(
                         "Saved batch changed. Check ./vpn results and retry."
                     )
-                batch_speed(backend, selected, args.samples, previous, args.switch_from)
+                batch_speed(
+                    backend,
+                    selected,
+                    args.samples,
+                    previous,
+                    args.switch_from,
+                    quick=args.quick,
+                    workers=args.jobs or 2,
+                )
         elif args.cmd == "scan":
             if args.remaining and args.full:
                 p.error("--remaining applies only to UDP 51820 checks")

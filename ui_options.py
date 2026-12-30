@@ -6,6 +6,7 @@ from pathlib import Path
 
 DEFAULTS = {
     "mode": 0,
+    "goal": 5,
     "workers": 3,
     "full": False,
     "daily_updates": False,
@@ -25,7 +26,8 @@ def read_settings(path):
     if not isinstance(raw, dict):
         return prefs
     for k, lo, hi in [
-        ("mode", 0, 2),
+        ("mode", 0, 3),
+        ("goal", 1, 50),
         ("workers", 1, 10),
         ("samples", 2, 20),
         ("single", 2, 20),
@@ -119,4 +121,6 @@ def scan_args(prefs):
         args.append("--outside")
     if prefs["full"]:
         args.append("--full")
+    if prefs["mode"] == 3:
+        return args + ["--smart", str(prefs["goal"])]
     return args + [[], ["--remaining"], ["--fresh"]][prefs["mode"]]

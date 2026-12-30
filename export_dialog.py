@@ -107,7 +107,7 @@ def show(parent, key, backend):
 
 def save_as(parent, filename, payload, result):
     chooser = Gtk.FileChooserDialog(
-        title="Save OpenVPN profile",
+        title="Save VPN profile",
         transient_for=parent,
         action=Gtk.FileChooserAction.SAVE,
         modal=True,
@@ -123,8 +123,9 @@ def save_as(parent, filename, payload, result):
     try:
         while chooser.run() == Gtk.ResponseType.OK:
             path = Path(chooser.get_filename())
-            if not path.name.lower().endswith(".ovpn"):
-                chooser.set_current_name(path.name + ".ovpn")
+            suffix = Path(filename).suffix
+            if not path.name.lower().endswith(suffix):
+                chooser.set_current_name(path.name + suffix)
                 continue
             mobile_profile.save(path, payload)
             result.set_text(f"Saved {path.name}. Keep this file private.")

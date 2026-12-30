@@ -116,6 +116,51 @@ class DashboardTests(unittest.TestCase):
         tabs.destroy()
         self.assertIsNone(controller.page)
 
+    def test_quick_compare_respects_visible_selection_and_priority(self):
+        p = self.panel
+        for row in p.rows:
+            row["priority"] = (0, -row["id"], 1, 0)
+        with patch.object(p, "confirm") as confirm:
+            p.quick.clicked()
+            title, detail, args = confirm.call_args.args
+            self.assertIn("5 of 7", title)
+            self.assertIn("20 MB", detail)
+            self.assertEqual(
+                args,
+                ["speed", "--quick", "7", "6", "5", "4", "3", "--switch", "-j", "3"],
+            )
+            p.toggle_compare()
+            p.selected = {3, 5}
+            p.search.set_text("JP#3")
+            self.wait(lambda: p.visible == {3})
+            p.quick.clicked()
+            self.assertEqual(
+                confirm.call_args.args[2][:4], ["speed", "--quick", "3", "--switch"]
+            )
+            self.assertEqual(p.selected, {3, 5})
+            p.search.set_text("JP#2")
+            self.wait(lambda: p.visible == {2})
+            self.assertFalse(p.quick.get_sensitive())
+            p.unselect()
+            self.assertTrue(p.quick.get_sensitive())
+            p.navigate(2)
+            self.assertFalse(p.quick.get_visible())
+
+    def test_smart_progress_uses_login_goal(self):
+        p = self.panel
+        p.smart_goal = 5
+        p.test_profile = None
+        p.output("PROGRESS 15/800  3 passed  32s")
+        self.assertAlmostEqual(p.bar.get_fraction(), 0.6)
+        self.assertIn("3 of 5 logins", p.counts.get_text())
+        p.output(
+            "DONE  Smart scan  ·  5 passed out of 20 checked  ·  780 left for later"
+        )
+        self.assertEqual(p.bar.get_fraction(), 1)
+        self.assertIn("780 left for later", p.result)
+        p.output("BEST  JP#1  ·  4.20 Mbps  ·  Best complete run")
+        self.assertIn("4.20 Mbps", p.result)
+
     def test_selection_and_cache(self):
         p = self.panel
         original = p.table.get_children()[0]
@@ -271,6 +316,63 @@ class DashboardTests(unittest.TestCase):
             args[1 : args.index("--switch")], list(map(str, sorted(p.selected)))
         )
         self.assertEqual(args[-2:], ["--switch-from", "home"])
+
+    def test_personal_tab_and_confirm(self):
+        p = self.panel
+        p.connection_changed("Home", None, "Counters", False, "home")
+        with (
+            patch(
+                "personal.saved",
+                return_value={"home": ("Home", "vpn"), "new": ("Office", "wireguard")},
+            ),
+            patch("personal.profiles", return_value=[]),
+        ):
+            p.navigate(3)
+            self.wait(lambda: not p.personal.loading)
+        self.assertFalse(p.quick.get_visible())
+        self.assertFalse(p.personal.actions["home"].get_sensitive())
+        with (
+            patch.object(ui.Gtk, "MessageDialog") as d,
+            patch.object(p, "launch") as launch,
+        ):
+            d.return_value.run.return_value = ui.Gtk.ResponseType.CANCEL
+            p.personal.actions["new"].clicked()
+            launch.assert_not_called()
+            d.return_value.run.return_value = ui.Gtk.ResponseType.OK
+            p.personal.actions["new"].clicked()
+            launch.assert_called_once_with(
+                ["personal", "--uuid", "new", "--switch", "--previous", "home"]
+            )
+        p.navigate(0)
+        self.assertTrue(p.quick.get_visible())
+
+    def test_private_qr_closes_automatically(self):
+        import shutil
+
+        import personal_ui
+
+        if not shutil.which("qrencode"):
+            self.skipTest("qrencode not installed")
+        parent = ui.Gtk.Window()
+        self.addCleanup(parent.destroy)
+
+        def fast_timer(seconds, callback):
+            self.assertEqual(seconds, 60)
+            return ui.GLib.timeout_add(40, callback)
+
+        with (
+            patch(
+                "personal.read_profile", return_value=b"[Interface]\nPrivateKey = dummy"
+            ),
+            patch.object(ui.GLib, "timeout_add_seconds", fast_timer),
+        ):
+            personal_ui.show_code(parent, Path("Phone.conf"))
+        self.assertFalse(
+            any(
+                w.get_title() == "Private WireGuard QR"
+                for w in ui.Gtk.Window.list_toplevels()
+            )
+        )
 
     def test_personal_vpn_consent(self):
         p = self.panel

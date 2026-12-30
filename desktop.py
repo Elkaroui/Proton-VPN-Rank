@@ -24,6 +24,8 @@ import activity
 import discovery
 import export_dialog
 import monitor
+import personal as private_vpns
+import personal_ui
 import provision
 import records
 import setup_dialog
@@ -68,6 +70,7 @@ def load_servers():
         measured = dict(db.execute("SELECT name,max(stamp) FROM runs GROUP BY name"))
     history = records.leaderboard()
     scored = dict(records.scores(history))
+    ranks = discovery.priorities()
     rows = []
     for key in dict.fromkeys([*scored, *ids]):
         if "@" not in key:
@@ -91,6 +94,7 @@ def load_servers():
                 "name": name,
                 "city": city,
                 "pair": pair,
+                "priority": ranks.get(pair, discovery.UNKNOWN),
                 "id": ids.get(key),
                 "score": scored.get(key, 0),
                 "speed": median,
@@ -127,6 +131,8 @@ def active():
 
 
 class Panel:
+    template = TEMPLATE
+
     def __init__(self, window):
         self.window = window
         window.set_title("VPNRank")
@@ -220,7 +226,7 @@ class Panel:
         self.pages.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.pages.set_transition_duration(120)
         self.tabs = []
-        for index, title in enumerate(("Servers", "Favorites", "Activity")):
+        for index, title in enumerate(("Servers", "Favorites", "Activity", "Personal")):
             self.tabs.append(
                 add(nav, button(title, lambda n=index: self.navigate(n), "tab"))
             )
@@ -289,6 +295,8 @@ class Panel:
         placeholder.show()
         self.table.set_sort_func(lambda a, b: a.order - b.order)
         self.make_activity()
+        self.personal = personal_ui.PersonalPage(self)
+        self.pages.add_titled(self.personal.widget, "personal", "Personal")
         foot = add(main, styled(box(), "footer"))
         self.status = add(foot, label("Ready", "small"), True)
         self.status.connect(
@@ -307,6 +315,10 @@ class Panel:
         )
         self.resume.set_no_show_all(True)
         self.pending = 0
+        self.quick = add(foot, button("Quick compare", self.quick_compare))
+        self.quick.set_tooltip_text(
+            "Test up to five promising servers in this view, using visible selections if checked. Two downloads each."
+        )
         self.compare_mode = add(foot, button("Compare servers", self.toggle_compare))
         self.stop = add(foot, button("Stop", self.cancel, "danger"))
         self.connects = []
@@ -324,7 +336,10 @@ class Panel:
         self.launch(["current", "--samples", str(self.prefs["single"])])
 
     def navigate(self, index):
-        if index != 2:
+        if index == 3:
+            self.pages.set_visible_child_name("personal")
+            self.personal.load()
+        elif index != 2:
             self.favorites_only = index == 1
             self.pages.set_visible_child_name("servers")
             self.render()
@@ -333,14 +348,16 @@ class Panel:
         self.update_tabs()
 
     def update_tabs(self, *_):
-        logs = self.pages.get_visible_child_name() == "activity"
-        active_tab = 2 if logs else int(self.favorites_only)
+        page = self.pages.get_visible_child_name()
+        logs = page != "servers"
+        active_tab = {"personal": 3, "activity": 2}.get(page, int(self.favorites_only))
         for number, tab in enumerate(self.tabs):
             context = tab.get_style_context()
             (context.add_class if number == active_tab else context.remove_class)(
                 "selected"
             )
         self.compare_mode.set_visible(not logs)
+        self.quick.set_visible(not logs)
         self.tabs[0].set_label(f"Servers   {len(self.rows)}")
         self.tabs[1].set_label(
             f"Favorites   {sum(r['key'] in self.favs for r in self.rows)}"
@@ -403,7 +420,7 @@ class Panel:
     def read_connection(self):
         try:
             current, uid, personal = active()
-            detail = monitor.summary()
+            detail = private_vpns.tunnel_stats() if personal else monitor.summary()
         except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
             GLib.idle_add(self.connection_changed, "", None, str(exc), True)
         else:
@@ -454,7 +471,7 @@ class Panel:
             (
                 current.split("@")[0] + "   ·   OpenVPN UDP"
                 if self.uuid
-                else "Personal VPN · NetworkManager"
+                else ("Personal VPN · " + self.detail)
                 if self.personal_uuid
                 else "External tunnel"
             )
@@ -737,6 +754,7 @@ class Panel:
 
     def busy(self):
         self.updates.render()
+        self.personal.update()
         running = self.proc is not None
         self.refresh.set_sensitive(
             not running and not self.loading and not self.updating_catalog
@@ -746,6 +764,7 @@ class Panel:
         self.export_current.set_visible(bool(self.uuid and self.current))
         self.export_current.set_sensitive(not running)
         self.top_five.set_sensitive(bool(self.visible))
+        self.quick.set_sensitive(not running and bool(self.quick_pool()))
         for b in [self.resume, self.scanbutton, *self.connects]:
             b.set_sensitive(not running)
         self.compare.set_label(f"Test selected ({len(self.selected)})")
@@ -803,7 +822,7 @@ class Panel:
 
     def confirm(self, title, detail, args, *, servers=None):
         action = "Continue"
-        if self.personal_uuid:
+        if self.personal_uuid and args[0] != "personal":
             args = [*args, "--switch-from", self.personal_uuid]
             if args[0] == "speed":
                 action = "Switch and test"
@@ -863,6 +882,43 @@ class Panel:
             ["use", "--switch", key, "--samples", str(self.prefs["single"])],
         )
 
+    def quick_pool(self):
+        if self.comparing and self.selected:
+            return self.visible & self.selected
+        return self.visible
+
+    def quick_compare(self):
+        pool = self.quick_pool()
+        candidates = [(r["id"], r["key"]) for r in self.rows if r["id"] in pool]
+        ranks = {
+            r["key"].split("@", 1)[1]: r.get("priority", discovery.UNKNOWN)
+            for r in self.rows
+            if r["id"] in pool
+        }
+        chosen = discovery.shortlist(candidates, ranks)
+        if not chosen:
+            return
+        names = ", ".join(key.split("@")[0] for _, key in chosen)
+        detail = (
+            f"{names}\n\nTwo samples each, up to {4 * len(chosen)} MB total. "
+            "Recent reliable speeds come first, then successful logins without speed results. "
+            "Your manual selection and unfinished tests are kept."
+        )
+        if not self.personal_uuid:
+            detail += " VPNRank will try to restore the starting connection."
+        self.confirm(
+            f"Quick compare · {len(chosen)} of {len(pool)} eligible",
+            detail,
+            [
+                "speed",
+                "--quick",
+                *(str(number) for number, _ in chosen),
+                "--switch",
+                "-j",
+                str(min(3, self.prefs["workers"])),
+            ],
+        )
+
     def batch(self):
         ids = sorted(self.selected)
         by_id = {r["id"]: r["name"] for r in self.rows if r["id"] in self.selected}
@@ -906,9 +962,9 @@ class Panel:
         )
         d.set_default_size(490, -1)
         outer = d.get_content_area()
-        outer.set_border_width(18)
-        col = box(True, 10)
-        col.set_border_width(12)
+        outer.set_border_width(10)
+        col = box(True, 6)
+        col.set_border_width(8)
         if settings:
             tabs = add(outer, Gtk.Notebook(), True)
             tabs.append_page(col, Gtk.Label(label="Scan defaults"))
@@ -944,16 +1000,13 @@ class Panel:
             add(
                 col,
                 Gtk.Label(
-                    label="New checks use your saved Proton OpenVPN login over the regular network. Your current VPN stays connected. Completed results are saved automatically.",
+                    label="Checks use your saved OpenVPN login over the regular network. Your current VPN stays connected.",
                     wrap=True,
                     xalign=0,
                 ),
             )
 
-        def field(title):
-            add(col, Gtk.Label(label=title, xalign=0))
-
-        field("Which addresses should be checked?")
+        add(col, Gtk.Label(label="Which addresses should be checked?", xalign=0))
         mode = add(
             col,
             dropdown(
@@ -961,12 +1014,23 @@ class Panel:
                     "Skip addresses checked in the last hour",
                     "Only addresses never checked",
                     "Repeat all checks",
+                    "Smart scan · Find working servers first",
                 ]
             ),
         )
         mode.set_active(self.prefs["mode"])
-        field("Countries")
-        region = add(col, Gtk.MenuButton())
+        smart = add(col, box())
+        add(smart, Gtk.Label(label="Stop after this many new logins", xalign=0), True)
+        goal = add(smart, Gtk.SpinButton.new_with_range(1, 50, 1))
+        goal.set_value(self.prefs["goal"])
+        smart.set_tooltip_text(
+            "Try recent winners first and skip addresses checked in the last hour."
+        )
+        smart.show_all()
+        smart.set_no_show_all(True)
+        countries = add(col, box())
+        add(countries, Gtk.Label(label="Countries", xalign=0))
+        region = add(countries, Gtk.MenuButton(), True)
         pop = Gtk.Popover.new(region)
         menu = box(True, 6)
         menu.set_border_width(10)
@@ -1022,13 +1086,15 @@ class Panel:
         update()
         outside = add(col, Gtk.CheckButton(label="Exclude Switzerland"))
         outside.set_active(self.prefs["outside"])
-        field("Simultaneous logins")
-        workers = add(col, Gtk.SpinButton.new_with_range(1, 10, 1))
+        parallel = add(col, box())
+        add(parallel, Gtk.Label(label="Simultaneous logins", xalign=0), True)
+        workers = add(parallel, Gtk.SpinButton.new_with_range(1, 10, 1))
         workers.set_value(self.prefs["workers"])
         full = add(col, Gtk.CheckButton(label="Try additional UDP ports (slower)"))
         full.set_active(self.prefs["full"])
 
         def adjust(*_):
+            smart.set_visible(mode.get_active() == 3)
             full.set_sensitive(mode.get_active() != 1 and not imported)
             if not full.get_sensitive():
                 full.set_active(False)
@@ -1051,6 +1117,7 @@ class Panel:
             prefs = {
                 **self.prefs,
                 "mode": mode.get_active(),
+                "goal": goal.get_value_as_int(),
                 "workers": workers.get_value_as_int(),
                 "outside": outside.get_active(),
                 "full": full.get_active(),
@@ -1229,6 +1296,12 @@ class Panel:
             else None
         )
         self.job = activity.TITLES[args[0]]
+        self.smart_goal = None
+        if args[0] == "scan" and "--smart" in args:
+            self.smart_goal = int(args[args.index("--smart") + 1])
+            self.job = "Smart scan"
+        if args[0] == "speed" and "--quick" in args:
+            self.job = "Quick compare"
         self.batch_step = None
         self.log_search.set_text("")
         self.log_filter.set_active(0)
@@ -1283,6 +1356,11 @@ class Panel:
         match = re.match(r"PROGRESS\s+(\d+)/(\d+)\s+(\d+) passed\s+([\d.]+)s", line)
         if match:
             done, total, hits = map(int, match.groups()[:3])
+            if self.smart_goal:
+                self.bar.set_fraction(min(hits / self.smart_goal, 1))
+                self.result = f"{hits} of {self.smart_goal} logins   ·   {done} checked"
+                self.counts.set_text(f"{self.result}   ·   {int(float(match[4]))}s")
+                return
             self.bar.set_fraction(done / max(total, 1))
             self.result = f"{done} of {total} checked   ·   {hits} passed"
             self.counts.set_text(
@@ -1330,7 +1408,10 @@ class Panel:
             self.result = event.message
         if event.title == "Result" and not self.result:
             self.result = event.message
-        if event.title in {"Saved", "Pending"}:
+        if event.title in {"Done", "Best"}:
+            self.bar.set_fraction(1)
+            self.counts.set_text(event.message)
+        if event.title in {"Saved", "Pending", "Best", "Done"}:
             self.result = event.message
         self.status.set_text(f"{event.title}   ·   {event.message}")
 

@@ -6,7 +6,7 @@ import selectors
 import shutil
 import subprocess as sp
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Event
 
@@ -82,11 +82,24 @@ def completed_logins(backend, password, dev, jobs, workers):
 
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vpn-login")
     try:
-        tasks = {pool.submit(check, job): job for job in jobs}
-        for future in as_completed(tasks):
-            result = future.result()
-            if not stop.is_set():
-                yield tasks[future], result
+        # Keep only one job per worker in flight, so reaching a scan goal
+        # cannot leave a catalog of queued login attempts.
+        pending = iter(jobs)
+        tasks = {}
+        while True:
+            while len(tasks) < workers and not stop.is_set():
+                job = next(pending, None)
+                if job is None:
+                    break
+                tasks[pool.submit(check, job)] = job
+            if not tasks:
+                break
+            done, _ = wait(tasks, return_when=FIRST_COMPLETED)
+            for future in done:
+                job = tasks.pop(future)
+                result = future.result()
+                if not stop.is_set():
+                    yield job, result
     finally:
         stop.set()
         pool.shutdown(wait=True, cancel_futures=True)

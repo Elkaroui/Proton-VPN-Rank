@@ -21,6 +21,9 @@ def database():
     db.execute(
         "CREATE TABLE IF NOT EXISTS logins (ip TEXT, port INTEGER, name TEXT, passed REAL, missed REAL, PRIMARY KEY(ip,port))"
     )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS login_times (ip TEXT, port INTEGER, stamp REAL, seconds REAL, PRIMARY KEY(ip,port))"
+    )
     db.execute("CREATE TABLE IF NOT EXISTS pairs (pair TEXT PRIMARY KEY, stamp REAL)")
     try:
         with db:
@@ -120,7 +123,7 @@ def choices(backend, recent):
     return list(dict.fromkeys(names))
 
 
-def log_login(name, ip, port, success):
+def log_login(name, ip, port, success, elapsed=None):
     when = time.time()
     with database() as db:
         db.execute(
@@ -131,6 +134,11 @@ def log_login(name, ip, port, success):
             missed=max(logins.missed,excluded.missed)""",
             (ip, port, name, when if success else 0, 0 if success else when),
         )
+        if success and elapsed is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO login_times VALUES(?,?,?,?)",
+                (ip, port, when, elapsed),
+            )
         return db.execute(
             "SELECT rowid FROM logins WHERE ip=? AND port=?", (ip, port)
         ).fetchone()[0]
@@ -153,3 +161,23 @@ def login_history(quick):
         if quick and port == 51820 and missed > now - 3600
     }
     return previous, misses
+
+
+def recent_scores(now):
+    """Score the last week by IP and port, even if Proton renames a server."""
+    samples = {}
+    latest_ok = {}
+    with database() as db:
+        for name, data in db.execute(
+            "SELECT name,data FROM runs WHERE stamp >= ? AND instr(name,'@')>0 ORDER BY stamp DESC LIMIT 1500",
+            (now - 7 * 86400,),
+        ):
+            pair = name.split("@", 1)[1]
+            values = json.loads(data)
+            valid = isinstance(values, list) and bool(values)
+            latest_ok.setdefault(pair, valid and all(v for v, _ in values))
+            bucket = samples.setdefault(pair, [])
+            if len(bucket) < 20:
+                bucket.extend((values if valid else [[0, 0]])[: 20 - len(bucket)])
+    ranked = dict(scores(samples)) if samples else {}
+    return {pair: (latest_ok[pair], score) for pair, score in ranked.items()}
